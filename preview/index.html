@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>McpAgent 远程 MCP 控制台 · Claude 风格 UI 静态预览</title>
+<style>
+  :root {
+    --bg-canvas: #F7F5EF;
+    --bg-card: #FFFDF9;
+    --bg-surface: #F0EEE6;
+    --bg-subtle: #F5F3EC;
+    --bg-chart: #FCFBF7;
+    --border: #E5E0D5;
+    --border-weak: #EEEAE1;
+    --text-primary: #1F1E1D;
+    --text-secondary: #4B4842;
+    --text-muted: #7A756B;
+    --accent: #D97757;
+    --accent-hover: #C6613F;
+    --accent-pressed: #B55034;
+    --accent-soft: #FBEEE7;
+    --success: #3F7D5A;
+    --success-soft: #EAF2EC;
+    --warning: #B7791F;
+    --warning-soft: #FAF0DF;
+    --error: #B4473F;
+    --error-soft: #F7E9E6;
+    --font-display: Georgia, "Microsoft YaHei UI", SimSun, serif;
+    --font-body: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-body);
+    background: #E8E4DA;
+    color: var(--text-primary);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 20px;
+    min-height: 100vh;
+  }
+  .preview-banner {
+    width: 1146px;
+    max-width: 100%;
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-bottom: 10px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .window {
+    width: 1146px;
+    max-width: 100%;
+    min-height: 733px;
+    background: var(--bg-canvas);
+    border: 1px solid #CFC9BC;
+    border-radius: 12px;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: 220px 1fr;
+    box-shadow: 0 18px 48px rgba(31, 30, 29, 0.14);
+  }
+  .sidebar {
+    background: var(--bg-surface);
+    border-right: 1px solid var(--border);
+    padding: 20px 14px 16px;
+    display: flex;
+    flex-direction: column;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 0 6px 22px; }
+  .brand-mark {
+    width: 28px; height: 28px; border-radius: 8px; background: var(--accent);
+    display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700;
+  }
+  .brand-title { font-family: var(--font-display); font-size: 17px; font-weight: 600; line-height: 1.1; }
+  .brand-sub { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
+  .nav-group { font-size: 11px; font-weight: 600; color: var(--text-muted); margin: 14px 0 6px 12px; }
+  .nav-group:first-of-type { margin-top: 0; }
+  .nav-btn {
+    width: 100%; border: none; background: transparent; cursor: pointer;
+    display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 9px;
+    font-family: var(--font-body); font-size: 13.5px; color: var(--text-secondary);
+    text-align: left; position: relative; margin-bottom: 3px;
+  }
+  .nav-btn:hover { background: #E9E5DB; color: var(--text-primary); }
+  .nav-btn.active { background: var(--accent-soft); color: var(--accent-pressed); font-weight: 600; }
+  .nav-btn.active::before {
+    content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px;
+    border-radius: 2px; background: var(--accent);
+  }
+  .sidebar-footer {
+    margin-top: auto; border-top: 1px solid var(--border-weak); padding: 12px 6px 0;
+    font-size: 11.5px; color: var(--text-secondary);
+  }
+  .sidebar-footer small { display: block; color: var(--text-muted); margin-top: 2px; font-size: 11px; }
+  .main { display: flex; flex-direction: column; min-width: 0; }
+  .header {
+    padding: 16px 24px 14px; border-bottom: 1px solid var(--border-weak);
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  }
+  .page-title { font-family: var(--font-display); font-size: 24px; font-weight: 600; }
+  .page-sub { font-size: 12.5px; color: var(--text-muted); margin-top: 3px; }
+  .header-right { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .pill {
+    font-size: 12px; padding: 3px 10px; border-radius: 999px; background: var(--bg-surface);
+    color: var(--text-secondary); display: inline-flex; align-items: center; gap: 6px;
+  }
+  .pill.mono { font-family: var(--font-mono); font-size: 11.5px; }
+  .pill.ok { background: var(--success-soft); color: var(--success); font-weight: 600; }
+  .dot { width: 7px; height: 7px; border-radius: 999px; background: var(--success); }
+  .actions { display: flex; gap: 8px; }
+  .btn {
+    border-radius: 8px; padding: 6px 13px; font-size: 13px; font-family: var(--font-body);
+    cursor: pointer; border: 1px solid var(--border); background: var(--bg-card); color: var(--text-primary);
+  }
+  .btn:hover { background: var(--bg-surface); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); }
+  .btn.danger { background: var(--error-soft); border-color: #E4C6C2; color: var(--error); }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--text-secondary); }
+  .content { padding: 20px 24px; flex: 1; overflow: auto; }
+  .page { display: none; }
+  .page.active { display: block; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .grid-net { display: grid; grid-template-columns: 1.25fr 0.75fr; gap: 16px; margin-bottom: 16px; }
+  .card {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px 18px; box-shadow: 0 2px 12px rgba(31,30,29,0.04);
+  }
+  .card h3 { font-size: 15px; font-weight: 600; padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--border-weak); }
+  .kv { font-size: 13px; color: var(--text-secondary); margin-bottom: 7px; line-height: 1.45; }
+  .mono { font-family: var(--font-mono); font-size: 12.5px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }
+  .table-wrap { border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--bg-card); margin-bottom: 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th { background: var(--bg-surface); color: var(--text-muted); font-size: 12px; font-weight: 600; text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  td { padding: 9px 10px; border-bottom: 1px solid var(--border-weak); }
+  tr:nth-child(even) td { background: var(--bg-subtle); }
+  tr.selected td { background: var(--accent-soft); }
+  .log-box {
+    background: var(--bg-chart); border: 1px solid var(--border-weak); border-radius: 8px;
+    padding: 10px 12px; font-family: var(--font-mono); font-size: 12.5px; min-height: 160px; white-space: pre-wrap;
+  }
+  .field-row { display: grid; grid-template-columns: 136px 1fr; align-items: center; margin-bottom: 12px; font-size: 13px; }
+  .input {
+    border: 1px solid var(--border); background: var(--bg-card); border-radius: 8px;
+    padding: 7px 10px; font-family: var(--font-body); font-size: 13px; color: var(--text-primary);
+  }
+  .chart-box { background: var(--bg-chart); border: 1px solid var(--border-weak); border-radius: 10px; padding: 8px; }
+</style>
+</head>
+<body>
+  <div class="preview-banner">
+    <span>McpAgent · Claude 风格 UI 静态预览（HTML/CSS 示意，非真实 WPF 运行截图）</span>
+    <span>基准尺寸 1146 × 733 · 数据引用自现状截图</span>
+  </div>
+
+  <div class="window">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">M</div>
+        <div>
+          <div class="brand-title">McpAgent</div>
+          <div class="brand-sub">远程 MCP 控制台</div>
+        </div>
+      </div>
+
+      <div class="nav-group">工作台</div>
+      <button class="nav-btn active" onclick="showPage(0, '概览', '查看远程网关连接状态、TLS 证书与当前设备摘要', this)">概览</button>
+      <button class="nav-btn" onclick="showPage(1, '网络与流量', '监控应用层 MCP/WSS 速率、累计流量与系统网卡参考', this)">网络与流量</button>
+      <button class="nav-btn" onclick="showPage(2, '任务', '查看并管理运行中与历史命令任务，实时检视输出', this)">任务</button>
+
+      <div class="nav-group">安全与管理</div>
+      <button class="nav-btn" onclick="showPage(3, '会话与凭证', '通过一次性配对码绑定设备，仅以掩码展示 DPAPI 凭证', this)">会话与凭证</button>
+      <button class="nav-btn" onclick="showPage(4, '审计与日志', '检索与导出已自动脱敏的本地操作与安全审计记录', this)">审计与日志</button>
+      <button class="nav-btn" onclick="showPage(5, '系统与设置', '配置工作区边界、权限档位、默认 Shell 与本机资源占用', this)">系统与设置</button>
+
+      <div class="sidebar-footer">
+        仅出站 WSS 443
+        <small>v1.0.0 · 独立运行</small>
+      </div>
+    </aside>
+
+    <section class="main">
+      <header class="header">
+        <div>
+          <div id="pageTitle" class="page-title">概览</div>
+          <div id="pageSub" class="page-sub">查看远程网关连接状态、TLS 证书与当前设备摘要</div>
+        </div>
+        <div class="header-right">
+          <div class="pills">
+            <span class="pill ok"><span class="dot"></span>已连接</span>
+            <span class="pill">运行: 0  排队: 0</span>
+            <span class="pill mono">↑ 0.0 B/s  ↓ 0.0 B/s</span>
+            <span class="pill mono">RTT: 227 ms  心跳: 15:35:36</span>
+          </div>
+          <div class="actions">
+            <button class="btn">暂停接收任务</button>
+            <button class="btn primary">断开 / 重连</button>
+          </div>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- 1. 概览 -->
+        <div class="page active">
+          <div class="grid-2">
+            <div class="card">
+              <h3>连接与协议</h3>
+              <div class="kv">公开端点：https://your-gateway.example.com/agent-mcp/bridge/ws</div>
+              <div class="kv">MCP 协议版本：2025-03-26 / 2025-06-18</div>
+              <div class="kv">网关版本：1.0.0</div>
+              <div class="kv">TLS 状态：有效（公信 CA）</div>
+              <div class="kv">证书颁发者：CN=YR2, O=Let's Encrypt, C=US</div>
+              <div class="kv">证书到期：2027-02-23 17:22 UTC</div>
+              <div class="kv">心跳间隔：20s · 最近心跳：15:35:36</div>
+              <div class="kv">重连次数：0 · 下次倒计时：0.0s</div>
+            </div>
+            <div class="card">
+              <h3>设备与凭证摘要</h3>
+              <div class="kv">设备名称：MY-PC</div>
+              <div class="kv mono">device_id：dev_example_00000000</div>
+              <div class="kv mono">设备令牌：mcp_dev_fN...aGEY</div>
+              <div class="kv">程序版本：McpAgent v1.0.0</div>
+              <div class="kv">工作区：C:\Users\YourName\McpWorkspace</div>
+              <div class="kv">权限档位：WorkspaceAuto</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. 网络与流量 -->
+        <div class="page">
+          <div class="grid-net">
+            <div class="card">
+              <h3>应用层流量（MCP / WSS）</h3>
+              <div class="kv mono">实时速率：↑ 0.0 B/s / ↓ 0.0 B/s</div>
+              <div class="kv mono">累计收发：↑ 11,610 B / ↓ 4,937 B</div>
+              <div class="kv mono">历史峰值：↑ 2.2 KB/s / ↓ 685.0 B/s</div>
+              <div class="kv mono">请求总数：12 · 成功：12 · 失败：0</div>
+            </div>
+            <div class="card">
+              <h3>系统网卡总流量（参考）</h3>
+              <div class="kv mono">网卡总速率：↑ 1.0 KB/s / ↓ 4.8 KB/s</div>
+              <div class="kv" style="color:var(--text-muted); font-size:12px; margin-top:10px;">说明：与应用层 MCP/WSS 流量分开统计，不含本机其他应用。</div>
+            </div>
+          </div>
+          <div class="card" style="margin-bottom:16px;">
+            <h3>最近 60 秒应用层速率曲线（↑ 赤陶橙 / ↓ 鼠尾草绿）</h3>
+            <div class="chart-box">
+              <svg viewBox="0 0 800 120" width="100%" height="120">
+                <line x1="0" y1="30" x2="800" y2="30" stroke="#EAE5DA"/>
+                <line x1="0" y1="60" x2="800" y2="60" stroke="#EAE5DA"/>
+                <line x1="0" y1="90" x2="800" y2="90" stroke="#EAE5DA"/>
+                <polyline fill="none" stroke="#D97757" stroke-width="2" points="0,112 80,112 100,98 120,112 320,112 340,95 360,112 580,112 600,97 620,112 800,112"/>
+                <polyline fill="none" stroke="#3F7D5A" stroke-width="2" points="0,112 85,112 105,103 125,112 328,112 348,101 368,112 586,112 606,104 626,112 800,112"/>
+              </svg>
+            </div>
+          </div>
+          <div class="card">
+            <h3>最近 5 分钟应用层速率曲线（↑ 赤陶橙 / ↓ 鼠尾草绿）</h3>
+            <div class="chart-box">
+              <svg viewBox="0 0 800 120" width="100%" height="120">
+                <line x1="0" y1="30" x2="800" y2="30" stroke="#EAE5DA"/>
+                <line x1="0" y1="60" x2="800" y2="60" stroke="#EAE5DA"/>
+                <line x1="0" y1="90" x2="800" y2="90" stroke="#EAE5DA"/>
+                <polyline fill="none" stroke="#D97757" stroke-width="2" points="0,112 95,112 108,18 118,86 128,60 138,72 148,80 158,32 168,112 800,112"/>
+                <polyline fill="none" stroke="#3F7D5A" stroke-width="2" points="0,112 98,112 110,74 122,98 134,84 146,94 158,82 170,112 800,112"/>
+              </svg>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. 任务 -->
+        <div class="page">
+          <div class="toolbar">
+            <button class="btn danger">取消选中任务</button>
+            <button class="btn">取消全部运行中任务</button>
+            <button class="btn">复制输出</button>
+            <button class="btn">导出任务日志</button>
+            <button class="btn ghost">清空视图</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>任务 ID</th><th>工具</th><th>任务描述</th><th>来源</th><th>命令/路径</th><th>PID</th><th>状态</th><th>退出码</th><th>截断</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="selected">
+                  <td class="mono">job_e511084ae193</td><td>run_command</td><td>等待 25 秒并输出文本</td><td>gemini-web</td><td class="mono">Write-Output 'JOB_START'; Start-Sleep ...</td><td>30040</td><td>cancelled</td><td>1</td><td>False</td>
+                </tr>
+                <tr>
+                  <td class="mono">job_c61fbcc6befc</td><td>run_command</td><td>输出文本：MCP_CMD_OK</td><td>gemini-web</td><td class="mono">echo MCP_CMD_OK</td><td>46016</td><td>succeeded</td><td>0</td><td>False</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="grid-2">
+            <div class="card">
+              <h3>STDOUT（250ms 批量刷新）</h3>
+              <div class="log-box">MCP_CMD_OK</div>
+            </div>
+            <div class="card">
+              <h3 style="color:var(--error);">STDERR</h3>
+              <div class="log-box" style="color:var(--error);"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. 会话与凭证 -->
+        <div class="page">
+          <div class="card" style="margin-bottom:16px; max-width:740px;">
+            <h3>设备配对（一次性配对码）</h3>
+            <div class="toolbar">
+              <span>配对码：</span>
+              <input class="input mono" style="width:240px;" placeholder="XXXX-XXXX-XXXX">
+              <button class="btn primary">执行配对</button>
+              <button class="btn danger">解除配对 / 清除凭证</button>
+            </div>
+          </div>
+          <div class="card" style="max-width:740px;">
+            <h3>当前设备凭证（仅掩码展示）</h3>
+            <div class="log-box" style="min-height:80px;">device_id: dev_example_00000000
+设备名称: MY-PC
+令牌掩码: mcp_dev_fN...aGEY</div>
+          </div>
+        </div>
+
+        <!-- 5. 审计与日志 -->
+        <div class="page">
+          <div class="card" style="margin-bottom:12px;">
+            <div class="toolbar" style="margin-bottom:0; justify-content:space-between;">
+              <div style="display:flex; gap:8px; align-items:center;">
+                <span>搜索：</span>
+                <input class="input" style="width:220px;" placeholder="工具名或摘要关键字">
+                <button class="btn">刷新</button>
+                <button class="btn">导出脱敏日志</button>
+                <button class="btn ghost">打开日志目录</button>
+              </div>
+              <span class="pill" style="background:var(--warning-soft); color:var(--warning);">所有敏感令牌已在写入前自动脱敏</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>时间</th><th>级别</th><th>类别</th><th>工具</th><th>状态</th><th>耗时(ms)</th><th>摘要</th></tr>
+              </thead>
+              <tbody>
+                <tr><td class="mono">2026-12-28 15:35:21</td><td>INFO</td><td>tool</td><td>run_command</td><td>ok</td><td>142</td><td>client=gemini-web</td></tr>
+                <tr><td class="mono">2026-12-28 15:34:58</td><td>WARN</td><td>policy</td><td>run_command</td><td>blocked</td><td>1</td><td>高危命令被拦截</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- 6. 系统与设置 -->
+        <div class="page">
+          <div class="card" style="margin-bottom:16px; max-width:740px;">
+            <h3>运行参数</h3>
+            <div class="field-row"><span>工作区根目录</span><input class="input" value="C:\Users\YourName\McpWorkspace"></div>
+            <div class="field-row"><span>权限档位</span><select class="input" style="width:260px;"><option>WorkspaceAuto (工作区自动)</option><option>ReadOnly (只读)</option><option>ConfirmEvery (每次确认)</option></select></div>
+            <div class="field-row"><span>默认 Shell</span><select class="input" style="width:260px;"><option>auto</option><option>powershell</option><option>pwsh</option><option>cmd</option></select></div>
+            <label style="display:flex; gap:8px; align-items:center; font-size:13px; color:var(--text-secondary); margin:8px 0 14px;">
+              <input type="checkbox"> 登录 Windows 时自动启动托盘程序（用户可见，写入 HKCU Run）
+            </label>
+            <button class="btn primary">保存设置</button>
+          </div>
+          <div class="card" style="max-width:740px;">
+            <h3>本机资源占用</h3>
+            <div class="log-box" style="min-height:44px;">程序内存: 278.7 MB  |  日志占用: 8.5 KB  |  PID: 48672</div>
+          </div>
+        </div>
+      </main>
+    </section>
+  </div>
+
+<script>
+  function showPage(idx, title, sub, btn) {
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    document.querySelectorAll('.page').forEach((p, i) => p.classList.toggle('active', i === idx));
+    document.getElementById('pageTitle').textContent = title;
+    document.getElementById('pageSub').textContent = sub;
+  }
+</script>
+</body>
+</html>

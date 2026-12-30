@@ -1,0 +1,37 @@
+# Build & publish artifacts
+dist/
+**/bin/
+**/obj/
+.test-temp/
+*.zip
+
+# IDE & editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Python / Node
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+
+# Logs, backups & temp
+*.log
+*.bak
+*.tmp
+Thumbs.db
+Desktop.ini
+
+# Secrets & certificates
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+*.pem
