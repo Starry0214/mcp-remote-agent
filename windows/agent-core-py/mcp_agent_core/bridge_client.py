@@ -201,6 +201,7 @@ class AgentBridgeClient:
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         client = msg.get("client") if isinstance(msg.get("client"), dict) else {}
         client_name = str(client.get("name", "unknown"))
+        session_id = str(client.get("session_id", "") or "")
 
         self.metrics.requests_total += 1
         try:
@@ -209,7 +210,7 @@ class AgentBridgeClient:
             elif method == "tools/call":
                 tool_name = str(params.get("name", ""))
                 arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-                result = await asyncio.to_thread(self.executor.call_tool, tool_name, arguments, client_name)
+                result = await asyncio.to_thread(self.executor.call_tool, tool_name, arguments, client_name, session_id)
             else:
                 await self._send_json(
                     ws,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import os
 import shutil
 import tempfile
@@ -11,8 +12,31 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .jobs import JobManager
+import json
+import uuid
+from .jobs import JobManager, ManagedJob
+from .leases import ResourceLeaseManager
 from .policy import PolicyViolation, WorkspaceGuard, check_tool_permission, redact_sensitive
+from .skills import SkillSecurityError, SkillStore, is_sensitive_filename, read_limited_utf8, _ensure_no_symlink_chain
+
+
+class StructuredToolError(Exception):
+    def __init__(self, category: str, payload: Dict[str, Any], message: str) -> None:
+        super().__init__(message)
+        self.category = category
+        self.payload = payload
+        self.message = message
+
+
+def _compute_file_sha256(path: Path) -> Optional[str]:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(16384), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
 
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
@@ -29,11 +53,71 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "command": {"type": "string", "description": "Command string to execute."},
                 "cwd": {"type": "string", "description": "Relative path inside workspace root (default '.')."},
-                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "default": 30},
+                "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 600, "default": 30},
                 "shell": {"type": "string", "enum": ["auto", "powershell", "pwsh", "cmd", "bash"], "default": "auto"},
                 "background": {"type": "boolean", "default": False},
+                "result_file": {"type": "string", "description": "Optional result file to read back on exit (max 64 KiB UTF-8)."},
+                "lock_key": {"type": "string", "description": "Optional resource lease key (^[A-Za-z0-9:._-]{1,128}$)."},
+                "lock_timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 30, "default": 0},
             },
             "required": ["command"],
+        },
+    },
+    {
+        "name": "job_wait",
+        "description": "Long-poll until a job completes or wait_seconds elapses (default 20s, max 40s), reading back result_file on exit.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "wait_seconds": {"type": "integer", "minimum": 1, "maximum": 40, "default": 20},
+                "cursor": {"type": "string", "default": "0:0"},
+                "max_chunk_bytes": {"type": "integer", "minimum": 256, "maximum": 262144, "default": 65536},
+            },
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "list_jobs",
+        "description": "List background/recent jobs (optionally scoped to current session, limit max 100).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_only": {"type": "boolean", "default": True},
+                "status": {"type": "string", "enum": ["running", "all"], "default": "all"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+        },
+    },
+    {
+        "name": "list_skills",
+        "description": "List installed workspace skills under .mcp-skills/.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "read_skill",
+        "description": "Read SKILL.md or a relative file inside .mcp-skills/<name>/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "file": {"type": "string", "default": "SKILL.md"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "import_skill",
+        "description": "Import a skill package (directory or .zip) into .mcp-skills/ with security checks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_path": {"type": "string"},
+                "name": {"type": "string"},
+                "overwrite": {"type": "boolean", "default": False},
+                "allow_secret_warnings": {"type": "boolean", "default": False},
+            },
+            "required": ["source_path"],
         },
     },
     {
@@ -224,6 +308,8 @@ class ToolExecutor:
         self.confirm_callback = confirm_callback
         self.audit_callback = audit_callback
         self.jobs = JobManager(max_output_bytes=max_output_bytes)
+        self.skills = SkillStore(workspace_root)
+        self.leases = ResourceLeaseManager()
         self.paused = False
 
     def _audit(self, level: str, category: str, tool_name: str, summary: str, status: str, duration_ms: int = 0) -> None:
@@ -272,7 +358,7 @@ class ToolExecutor:
     def list_tools(self) -> Dict[str, Any]:
         return {"tools": TOOL_DEFINITIONS}
 
-    def call_tool(self, name: str, arguments: Optional[dict], client_name: str = "unknown") -> Dict[str, Any]:
+    def call_tool(self, name: str, arguments: Optional[dict], client_name: str = "unknown", session_id: str = "") -> Dict[str, Any]:
         args = arguments if isinstance(arguments, dict) else {}
         start = time.monotonic()
 
@@ -287,13 +373,23 @@ class ToolExecutor:
 
         try:
             if name == "run_command":
-                data = self._run_command(args, client_name)
+                data = self._run_command(args, client_name, session_id)
             elif name == "job_status":
                 data = self._job_status(args)
             elif name == "job_output":
                 data = self._job_output(args)
+            elif name == "job_wait":
+                data = self._job_wait(args)
+            elif name == "list_jobs":
+                data = self._list_jobs(args, session_id)
             elif name == "job_cancel":
                 data = self._job_cancel(args)
+            elif name == "list_skills":
+                data = {"skills": self.skills.list_skills()}
+            elif name == "read_skill":
+                data = self._read_skill(args)
+            elif name == "import_skill":
+                data = self._import_skill(args, client_name)
             elif name == "list_dir":
                 data = self._list_dir(args)
             elif name == "read_file":
@@ -312,6 +408,28 @@ class ToolExecutor:
             dur = int((time.monotonic() - start) * 1000)
             self._audit("INFO", "tool", name, f"client={client_name} ok", "ok", dur)
             return self._ok_result(data)
+        except StructuredToolError as exc:
+            dur = int((time.monotonic() - start) * 1000)
+            self._audit("WARN", exc.category, name, f"{exc.payload.get('error_code', 'ERROR')}: {exc.message}", "blocked", dur)
+            return {
+                "content": [{"type": "text", "text": json.dumps(exc.payload, ensure_ascii=False, indent=2)}],
+                "structuredContent": exc.payload,
+                "isError": True,
+            }
+        except SkillSecurityError as exc:
+            dur = int((time.monotonic() - start) * 1000)
+            self._audit("WARN", "skill", name, f"{exc.code}: {exc.message}", "blocked", dur)
+            err_payload = {
+                "ok": False,
+                "error_code": exc.code,
+                "message": redact_sensitive(exc.message),
+                "warnings": exc.warnings,
+            }
+            return {
+                "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False, indent=2)}],
+                "structuredContent": err_payload,
+                "isError": True,
+            }
         except PolicyViolation as exc:
             dur = int((time.monotonic() - start) * 1000)
             self._audit("WARN", exc.category, name, f"Violation: {exc.message}", "blocked", dur)
@@ -336,7 +454,8 @@ class ToolExecutor:
             "isError": True,
         }
 
-    def _run_command(self, args: dict, client_name: str) -> Dict[str, Any]:
+    def _run_command(self, args: dict, client_name: str, session_id: str = "") -> Dict[str, Any]:
+        call_start = time.monotonic()
         command = str(args.get("command", "")).strip()
         if not command:
             raise PolicyViolation(-32602, "run_command requires non-empty 'command'")
@@ -344,18 +463,114 @@ class ToolExecutor:
         cwd_path = self.guard.resolve_path(cwd_rel, must_exist=True, allow_root=True)
         if not cwd_path.is_dir():
             raise PolicyViolation(-32021, f"cwd is not a directory: {cwd_rel}")
-        timeout = min(self.max_timeout_seconds, max(1, int(args.get("timeout_seconds", 30))))
-        shell = str(args.get("shell", "auto") or "auto")
         background = bool(args.get("background", False))
+        raw_timeout = args.get("timeout_seconds")
+        if background:
+            if raw_timeout is None or int(raw_timeout) <= 0:
+                timeout = 0
+            else:
+                timeout = min(self.max_timeout_seconds, max(1, int(raw_timeout)))
+        else:
+            t_val = int(raw_timeout) if raw_timeout is not None and int(raw_timeout) > 0 else 30
+            timeout = min(self.max_timeout_seconds, max(1, t_val))
+        shell = str(args.get("shell", "auto") or "auto")
+        description = str(args.get("description", "") or "").strip()
 
-        job = self.jobs.start_command(
-            command=command,
-            cwd=str(cwd_path),
-            cwd_display=self.guard.relative_display(cwd_path),
-            shell=shell,
-            timeout_seconds=timeout,
-            client_name=client_name,
-        )
+        result_file_full: Optional[str] = None
+        result_file_display: Optional[str] = None
+        rf_pre_exists = False
+        rf_pre_mtime: Optional[float] = None
+        rf_pre_size: Optional[int] = None
+        rf_pre_sha256: Optional[str] = None
+        raw_rf = args.get("result_file")
+        if isinstance(raw_rf, str) and raw_rf.strip():
+            rf_rel = raw_rf.strip() if os.path.isabs(raw_rf.strip()) else os.path.join(cwd_rel, raw_rf.strip())
+            rf_path = self.guard.resolve_path(rf_rel, must_exist=False, allow_root=False)
+            if is_sensitive_filename(rf_path):
+                raise PolicyViolation(-32025, f"Sensitive file blocked as result_file: {raw_rf}")
+            _ensure_no_symlink_chain(self.guard.root, rf_path)
+            result_file_full = str(rf_path)
+            result_file_display = self.guard.relative_display(rf_path)
+            if rf_path.is_file():
+                st_rf = rf_path.stat()
+                rf_pre_exists = True
+                rf_pre_mtime = st_rf.st_mtime
+                rf_pre_size = st_rf.st_size
+                if st_rf.st_size <= 64 * 1024:
+                    rf_pre_sha256 = _compute_file_sha256(rf_path)
+
+        raw_lock = args.get("lock_key")
+        lock_key = raw_lock if isinstance(raw_lock, str) and raw_lock != "" else None
+        if lock_key is not None and lock_key.strip() == "":
+            lock_key = None
+        lock_timeout = max(0, min(30, int(args.get("lock_timeout_seconds", 0) or 0)))
+        lease_token: Optional[str] = None
+        if lock_key is not None:
+            lease_res = self.leases.acquire(
+                lock_key=lock_key,
+                session_id=session_id,
+                job_id_placeholder=f"pending_{uuid.uuid4().hex}",
+                ttl_seconds=ResourceLeaseManager.compute_ttl(timeout),
+                max_wait_seconds=float(lock_timeout),
+            )
+            if not lease_res.acquired:
+                busy_payload = {
+                    "ok": False,
+                    "error_code": lease_res.error_code or "LOCK_BUSY",
+                    "lock_key": lease_res.lock_key,
+                    "holder_job_id": lease_res.holder_job_id,
+                    "holder_session_id": lease_res.holder_session_id,
+                    "retry_after_seconds": lease_res.retry_after_seconds,
+                    "message": lease_res.message or f"资源锁 {lock_key} 正忙",
+                }
+                raise StructuredToolError("lock", busy_payload, str(busy_payload["message"]))
+            lock_key = lease_res.lock_key
+            lease_token = lease_res.lease_token
+
+            if not background:
+                elapsed_after_lock = time.monotonic() - call_start
+                if (45.0 - elapsed_after_lock) < 5.0:
+                    self.leases.release(lock_key, lease_token or "")
+                    budget_payload = {
+                        "ok": False,
+                        "error_code": "LOCK_BUSY",
+                        "lock_key": lock_key,
+                        "holder_job_id": None,
+                        "holder_session_id": None,
+                        "retry_after_seconds": 5,
+                        "message": "等待资源锁后剩余同步预算不足 5 秒，已释放锁请重试或改用 background=true",
+                    }
+                    raise StructuredToolError("lock", budget_payload, str(budget_payload["message"]))
+
+        try:
+            release_cb = (lambda: self.leases.release(lock_key, lease_token)) if (lock_key and lease_token) else None
+            populate_cb = self._populate_result_file if result_file_full else None
+            job = self.jobs.start_command(
+                command=command,
+                cwd=str(cwd_path),
+                cwd_display=self.guard.relative_display(cwd_path),
+                shell=shell,
+                timeout_seconds=timeout,
+                client_name=client_name,
+                description=description,
+                session_id=session_id,
+                lock_key=lock_key,
+                lease_token=lease_token,
+                result_file_full_path=result_file_full,
+                result_file_display=result_file_display,
+                result_file_pre_exists=rf_pre_exists,
+                result_file_pre_mtime=rf_pre_mtime,
+                result_file_pre_size=rf_pre_size,
+                result_file_pre_sha256=rf_pre_sha256,
+                release_lease_cb=release_cb,
+                populate_result_cb=populate_cb,
+            )
+            if lock_key and lease_token:
+                self.leases.bind_job_id(lock_key, lease_token, job.job_id)
+        except Exception:
+            if lock_key and lease_token:
+                self.leases.release(lock_key, lease_token)
+            raise
 
         if background:
             return {
@@ -365,10 +580,17 @@ class ToolExecutor:
                 "cwd": job.cwd,
                 "shell": job.shell,
                 "started_at": job.started_at,
+                "timeout_seconds": job.timeout_seconds,
+                "lock_key": job.lock_key,
+                "result_file": job.result_file_display,
+                "result_status": "pending" if job.result_file_display else None,
             }
 
-        wait_sec = min(timeout + 2.0, self.sync_wait_cap_seconds) if timeout < self.sync_wait_cap_seconds else self.sync_wait_cap_seconds
-        finished = job.done_event.wait(timeout=wait_sec)
+        elapsed = time.monotonic() - call_start
+        remaining_budget = max(0.0, 45.0 - elapsed)
+        desired_wait = min(timeout + 2.0, self.sync_wait_cap_seconds) if (timeout > 0 and timeout < self.sync_wait_cap_seconds) else self.sync_wait_cap_seconds
+        wait_sec = min(desired_wait, remaining_budget)
+        finished = job.done_event.wait(timeout=wait_sec) if wait_sec > 0 else job.done_event.is_set()
         if not finished:
             return {
                 "job_id": job.job_id,
@@ -377,7 +599,10 @@ class ToolExecutor:
                 "cwd": job.cwd,
                 "shell": job.shell,
                 "started_at": job.started_at,
-                "note": f"Command exceeded sync wait cap ({wait_sec}s); continuing in background. Use job_status/job_output/job_cancel.",
+                "lock_key": job.lock_key,
+                "result_file": job.result_file_display,
+                "result_status": "pending" if job.result_file_display else None,
+                "note": f"Command exceeded sync wait cap ({round(wait_sec, 1)}s); continuing in background. Use job_wait/job_status/job_output/job_cancel.",
             }
 
         out = job.read_output_slice(0, 0, max_chunk_bytes=min(131072, job.max_buffer_bytes))
@@ -395,7 +620,118 @@ class ToolExecutor:
             "truncated": st["truncated"],
             "stdout_bytes": st["stdout_bytes"],
             "stderr_bytes": st["stderr_bytes"],
+            "lock_key": job.lock_key,
+            "result_file": job.result_file_display,
+            "result_status": job.result_status,
+            "result_content": job.result_content,
+            "result_truncated": job.result_truncated,
+            "result_error": job.result_error,
+            "partial_side_effect_hint": job.partial_side_effect_hint,
         }
+
+    def _populate_result_file(self, job: ManagedJob) -> None:
+        raw_path = job.result_file_full_path
+        if not raw_path:
+            return
+        try:
+            p = Path(raw_path)
+            if is_sensitive_filename(p):
+                job.result_status = "error"
+                job.result_error = "SENSITIVE_FILE_BLOCKED"
+                return
+            _ensure_no_symlink_chain(self.guard.root, p)
+            if not p.is_file():
+                job.result_status = "missing"
+                return
+            st_now = p.stat()
+            unchanged = (
+                job.result_file_pre_exists
+                and job.result_file_pre_mtime is not None
+                and st_now.st_mtime == job.result_file_pre_mtime
+                and job.result_file_pre_size is not None
+                and st_now.st_size == job.result_file_pre_size
+            )
+            if unchanged and job.result_file_pre_sha256 and st_now.st_size <= 64 * 1024:
+                cur_sha = _compute_file_sha256(p)
+                if cur_sha and cur_sha != job.result_file_pre_sha256:
+                    unchanged = False
+            content, truncated = read_limited_utf8(p, 64 * 1024)
+            job.result_content = content
+            job.result_truncated = truncated
+            job.result_status = "stale_warning" if unchanged else ("truncated" if truncated else "ok")
+        except SkillSecurityError as exc:
+            job.result_status = "error"
+            job.result_error = exc.code
+        except Exception as exc:
+            job.result_status = "error"
+            job.result_error = redact_sensitive(str(exc))
+
+    def _job_wait(self, args: dict) -> Dict[str, Any]:
+        job_id = str(args.get("job_id", "")).strip()
+        job = self.jobs.get_job(job_id)
+        if job is None:
+            not_found_payload = {
+                "ok": False,
+                "error_code": "JOB_NOT_FOUND",
+                "job_id": job_id,
+                "message": f"未找到或已清理任务: {job_id}",
+            }
+            raise StructuredToolError("job", not_found_payload, str(not_found_payload["message"]))
+        wait_sec = max(1, min(40, int(args.get("wait_seconds", 20) or 20)))
+        sc, ec = _parse_cursor(args.get("cursor"))
+        max_chunk = max(256, min(262144, int(args.get("max_chunk_bytes", 65536) or 65536)))
+        timed_out_waiting = False
+        if not job.done_event.is_set():
+            timed_out_waiting = not job.done_event.wait(timeout=float(wait_sec))
+        out = job.read_output_slice(sc, ec, max_chunk_bytes=max_chunk)
+        out.update(
+            {
+                "timed_out_waiting": timed_out_waiting,
+                "lock_key": job.lock_key,
+                "result_file": job.result_file_display,
+                "result_status": job.result_status,
+                "result_content": job.result_content,
+                "result_truncated": job.result_truncated,
+                "result_error": job.result_error,
+                "partial_side_effect_hint": job.partial_side_effect_hint,
+            }
+        )
+        return out
+
+    def _list_jobs(self, args: dict, session_id: str) -> Dict[str, Any]:
+        session_only = args.get("session_only", True) is not False
+        status = str(args.get("status", "all") or "all")
+        limit = int(args.get("limit", 20) or 20)
+        jobs, applied, reason = self.jobs.list_jobs_filtered(
+            session_id=session_id,
+            session_only=session_only,
+            status=status,
+            limit=limit,
+        )
+        return {
+            "jobs": jobs,
+            "count": len(jobs),
+            "session_filter_applied": applied,
+            "reason": reason,
+        }
+
+    def _read_skill(self, args: dict) -> Dict[str, Any]:
+        name = str(args.get("name", ""))
+        file_arg = args.get("file") if isinstance(args.get("file"), str) else None
+        return self.skills.read_skill(name, file_arg)
+
+    def _import_skill(self, args: dict, client_name: str = "unknown") -> Dict[str, Any]:
+        src_rel = str(args.get("source_path", ""))
+        src_full = self.guard.resolve_path(src_rel, must_exist=True, allow_root=False)
+        name_override = args.get("name") if isinstance(args.get("name"), str) else None
+        overwrite = bool(args.get("overwrite", False))
+        allow_warnings = bool(args.get("allow_secret_warnings", False))
+        res = self.skills.import_skill(src_full, name_override, overwrite, allow_warnings)
+        warnings = res.get("warnings") or []
+        if allow_warnings and warnings:
+            rules = ",".join(sorted({str(w.get("rule_id", "")) for w in warnings}))
+            self._audit("WARN", "skill", "import_skill", f"client={client_name} allow_secret_warnings=true 放行 {len(warnings)} 条敏感扫描命中 ({rules})", "warn_bypass")
+        return res
 
     def _job_status(self, args: dict) -> Dict[str, Any]:
         job_id = str(args.get("job_id", "")).strip()

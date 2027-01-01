@@ -129,12 +129,20 @@ class WorkspaceGuard:
                     raise PolicyViolation(-32020, f"Path traversal rejected: {raw}", "path") from exc
                 continue
             cur = cur / part
-            if cur.is_symlink():
+            is_reparse = cur.is_symlink()
+            if not is_reparse and cur.exists():
+                try:
+                    st = os.lstat(cur)
+                    attrs = getattr(st, "st_file_attributes", 0)
+                    is_reparse = bool(attrs & 0x0400)
+                except OSError as exc:
+                    raise PolicyViolation(-32020, f"Cannot verify reparse point attributes: {raw}", "symlink") from exc
+            if is_reparse:
                 real_target = cur.resolve(strict=False)
                 try:
                     real_target.relative_to(self.root)
                 except ValueError as exc:
-                    raise PolicyViolation(-32020, f"Symlink target escapes workspace root: {raw}", "symlink") from exc
+                    raise PolicyViolation(-32020, f"Symlink/reparse target escapes workspace root: {raw}", "symlink") from exc
 
         if must_exist and not candidate.exists():
             raise PolicyViolation(-32021, f"Path not found: {raw}", "path")
@@ -164,8 +172,8 @@ def check_tool_permission(
 
     Returns (allowed, reason).
     """
-    is_read_only_tool = tool_name in ("list_dir", "read_file", "job_status", "job_output")
-    is_write_tool = tool_name in ("write_file", "apply_patch")
+    is_read_only_tool = tool_name in ("list_dir", "read_file", "job_status", "job_output", "job_wait", "list_jobs", "list_skills", "read_skill")
+    is_write_tool = tool_name in ("write_file", "apply_patch", "import_skill", "filebox_upload", "filebox_download")
     is_cmd_tool = tool_name == "run_command"
 
     if permission_mode == PERMISSION_READONLY:

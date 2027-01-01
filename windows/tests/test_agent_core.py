@@ -113,12 +113,28 @@ class AgentCoreTests(unittest.TestCase):
             {"command": "echo part1; sleep 0.3; echo part2; sleep 10", "background": True},
         )
         job_id = bg["structuredContent"]["job_id"]
-        time.sleep(0.15)
-        o1 = self.exec.call_tool("job_output", {"job_id": job_id, "cursor": "0:0"})["structuredContent"]
+        deadline = time.monotonic() + 3.0
+        o1 = {"stdout": "", "next_cursor": "0:0"}
+        while time.monotonic() < deadline:
+            chunk = self.exec.call_tool("job_output", {"job_id": job_id, "cursor": o1["next_cursor"]})["structuredContent"]
+            o1["stdout"] += chunk["stdout"]
+            o1["next_cursor"] = chunk["next_cursor"]
+            if "part1" in o1["stdout"]:
+                break
+            time.sleep(0.05)
         self.assertIn("part1", o1["stdout"])
-        time.sleep(0.35)
-        o2 = self.exec.call_tool("job_output", {"job_id": job_id, "cursor": o1["next_cursor"]})["structuredContent"]
-        self.assertIn("part2", o2["stdout"])
+        combined = o1["stdout"]
+        deadline = time.monotonic() + 3.0
+        o2 = {"stdout": "", "next_cursor": o1["next_cursor"]}
+        while "part2" not in combined and time.monotonic() < deadline:
+            chunk = self.exec.call_tool("job_output", {"job_id": job_id, "cursor": o2["next_cursor"]})["structuredContent"]
+            o2["stdout"] += chunk["stdout"]
+            combined += chunk["stdout"]
+            o2["next_cursor"] = chunk["next_cursor"]
+            if "part2" in combined:
+                break
+            time.sleep(0.05)
+        self.assertIn("part2", combined)
 
         c1 = self.exec.call_tool("job_cancel", {"job_id": job_id})["structuredContent"]
         c2 = self.exec.call_tool("job_cancel", {"job_id": job_id})["structuredContent"]

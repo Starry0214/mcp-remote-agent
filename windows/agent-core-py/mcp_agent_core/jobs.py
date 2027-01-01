@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shlex
 import signal
 import subprocess
@@ -12,9 +13,15 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .policy import sanitize_subprocess_env
+
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+
+
+def is_valid_session_id(session_id: Optional[str]) -> bool:
+    return bool(session_id and _SESSION_ID_RE.fullmatch(session_id))
 
 
 def _iso_now() -> str:
@@ -87,9 +94,65 @@ class ManagedJob:
     stderr_dropped_bytes: int = 0
     timed_out: bool = False
     cancelled: bool = False
+    session_id: str = ""
+    lock_key: Optional[str] = None
+    lease_token: Optional[str] = None
+    result_file_full_path: Optional[str] = None
+    result_file_display: Optional[str] = None
+    result_file_pre_exists: bool = False
+    result_file_pre_mtime: Optional[float] = None
+    result_file_pre_size: Optional[int] = None
+    result_file_pre_sha256: Optional[str] = None
+    description: str = ""
+    result_status: Optional[str] = None
+    result_content: Optional[str] = None
+    result_truncated: bool = False
+    result_error: Optional[str] = None
+    partial_side_effect_hint: Optional[str] = None
+    release_lease_cb: Optional[Callable[[], Any]] = None
+    populate_result_cb: Optional[Callable[["ManagedJob"], Any]] = None
+    _lease_released: bool = False
+    _result_populated: bool = False
     proc: Optional[subprocess.Popen] = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+    result_lock: threading.Lock = field(default_factory=threading.Lock)
     done_event: threading.Event = field(default_factory=threading.Event)
+
+    def try_mark_terminal_state(self, status: str, exit_code: int, partial_side_effect_hint: Optional[str] = None) -> bool:
+        with self.lock:
+            if self.status in ("succeeded", "failed", "cancelled", "timeout"):
+                return False
+            self.exit_code = exit_code
+            self.ended_at = _iso_now()
+            self.end_mono = time.monotonic()
+            self.status = status
+            if partial_side_effect_hint:
+                self.partial_side_effect_hint = partial_side_effect_hint
+            return True
+
+    def release_lease_once(self) -> None:
+        with self.lock:
+            if self._lease_released:
+                return
+            self._lease_released = True
+            cb = self.release_lease_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def populate_result_once(self) -> None:
+        with self.result_lock:
+            if self._result_populated:
+                return
+            self._result_populated = True
+            cb = self.populate_result_cb
+            if cb is not None:
+                try:
+                    cb(self)
+                except Exception:
+                    pass
 
     @property
     def duration_ms(self) -> int:
@@ -127,9 +190,13 @@ class ManagedJob:
 
     def to_status_dict(self) -> Dict[str, Any]:
         with self.lock:
+            rem: Optional[int] = None
+            if self.timeout_seconds > 0 and self.ended_at is None:
+                rem = max(0, int(round(self.timeout_seconds - (time.monotonic() - self.start_mono))))
             return {
                 "job_id": self.job_id,
                 "tool_name": self.tool_name,
+                "description": self.description or self.command[:80],
                 "client_name": self.client_name,
                 "command": self.command,
                 "cwd": self.cwd,
@@ -137,6 +204,9 @@ class ManagedJob:
                 "pid": self.pid,
                 "status": self.status,
                 "exit_code": self.exit_code,
+                "exit_hint": None,
+                "diagnostics": None,
+                "notes": None,
                 "started_at": self.started_at,
                 "ended_at": self.ended_at,
                 "duration_ms": self.duration_ms,
@@ -146,6 +216,12 @@ class ManagedJob:
                 "truncated": self.truncated,
                 "timed_out": self.timed_out,
                 "cancelled": self.cancelled,
+                "timeout_seconds": self.timeout_seconds,
+                "remaining_seconds": rem,
+                "session_id": self.session_id or None,
+                "lock_key": self.lock_key,
+                "result_status": self.result_status,
+                "partial_side_effect_hint": self.partial_side_effect_hint,
             }
 
     def _decode_bytes(self, data: bytes) -> str:
@@ -273,9 +349,15 @@ def _build_shell_argv(command: str, shell: str) -> tuple[List[str], str, Dict[st
 
 
 class JobManager:
-    def __init__(self, max_output_bytes: int = 1024 * 1024, max_jobs_retained: int = 100) -> None:
+    def __init__(
+        self,
+        max_output_bytes: int = 1024 * 1024,
+        max_jobs_retained: int = 200,
+        max_running_jobs: int = 32,
+    ) -> None:
         self.max_output_bytes = max_output_bytes
         self.max_jobs_retained = max_jobs_retained
+        self.max_running_jobs = max_running_jobs
         self._lock = threading.RLock()
         self._jobs: Dict[str, ManagedJob] = {}
 
@@ -291,9 +373,43 @@ class JobManager:
         with self._lock:
             return [j.to_status_dict() for j in reversed(list(self._jobs.values()))]
 
+    def list_jobs_filtered(
+        self,
+        session_id: Optional[str] = None,
+        session_only: bool = True,
+        status: str = "all",
+        limit: int = 20,
+    ) -> Tuple[List[Dict[str, Any]], bool, Optional[str]]:
+        clamped = max(1, min(100, int(limit)))
+        norm_status = (status or "all").strip().lower()
+        session_filter_applied = False
+        reason: Optional[str] = None
+        with self._lock:
+            items = list(reversed(list(self._jobs.values())))
+        if session_only:
+            if is_valid_session_id(session_id):
+                items = [j for j in items if j.session_id == session_id]
+                session_filter_applied = True
+            else:
+                reason = "missing_session_id"
+        if norm_status == "running":
+            items = [j for j in items if j.status in ("queued", "running")]
+        return [j.to_status_dict() for j in items[:clamped]], session_filter_applied, reason
+
     def get_job(self, job_id: str) -> Optional[ManagedJob]:
         with self._lock:
             return self._jobs.get(job_id)
+
+    def _prune_completed_locked(self) -> None:
+        finished = [
+            (jid, j)
+            for jid, j in self._jobs.items()
+            if j.status in ("succeeded", "failed", "cancelled", "timeout")
+        ]
+        finished.sort(key=lambda item: item[1].end_mono if item[1].end_mono is not None else item[1].start_mono)
+        excess = len(finished) - self.max_jobs_retained
+        for jid, _ in finished[: max(0, excess)]:
+            del self._jobs[jid]
 
     def start_command(
         self,
@@ -303,31 +419,59 @@ class JobManager:
         shell: str = "auto",
         timeout_seconds: int = 30,
         client_name: str = "unknown",
+        description: str = "",
+        session_id: str = "",
+        lock_key: Optional[str] = None,
+        lease_token: Optional[str] = None,
+        result_file_full_path: Optional[str] = None,
+        result_file_display: Optional[str] = None,
+        result_file_pre_exists: bool = False,
+        result_file_pre_mtime: Optional[float] = None,
+        result_file_pre_size: Optional[int] = None,
+        result_file_pre_sha256: Optional[str] = None,
+        release_lease_cb: Optional[Callable[[], Any]] = None,
+        populate_result_cb: Optional[Callable[[ManagedJob], Any]] = None,
     ) -> ManagedJob:
+        valid_sid = session_id if is_valid_session_id(session_id) else ""
         argv, resolved_shell, extra_env, prepend_paths = _build_shell_argv(command, shell)
+        effective_timeout = 0 if int(timeout_seconds) <= 0 else int(timeout_seconds)
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         job = ManagedJob(
             job_id=job_id,
             tool_name="run_command",
             client_name=client_name,
             command=command,
+            description=description,
             cwd=cwd_display,
             shell=resolved_shell,
-            timeout_seconds=max(1, int(timeout_seconds)),
+            timeout_seconds=effective_timeout,
             max_buffer_bytes=self.max_output_bytes,
             status="queued",
+            session_id=valid_sid,
+            lock_key=lock_key,
+            lease_token=lease_token,
+            result_file_full_path=result_file_full_path,
+            result_file_display=result_file_display,
+            result_file_pre_exists=result_file_pre_exists,
+            result_file_pre_mtime=result_file_pre_mtime,
+            result_file_pre_size=result_file_pre_size,
+            result_file_pre_sha256=result_file_pre_sha256,
+            release_lease_cb=release_lease_cb,
+            populate_result_cb=populate_result_cb,
         )
         with self._lock:
+            active_or_queued = sum(1 for j in self._jobs.values() if j.status in ("running", "queued"))
+            if active_or_queued >= self.max_running_jobs:
+                raise RuntimeError(f"已达到最大并发运行任务数上限 ({self.max_running_jobs})")
             self._jobs[job_id] = job
-            if len(self._jobs) > self.max_jobs_retained:
-                for old_id, old_job in list(self._jobs.items()):
-                    if old_job.status not in ("queued", "running"):
-                        del self._jobs[old_id]
-                        if len(self._jobs) <= self.max_jobs_retained:
-                            break
+            self._prune_completed_locked()
 
         env = sanitize_subprocess_env()
         env.update(extra_env)
+        if valid_sid:
+            env["MCP_SESSION_ID"] = valid_sid
+        else:
+            env.pop("MCP_SESSION_ID", None)
         if prepend_paths:
             cur_path = env.get("PATH", "")
             prefix = os.pathsep.join(prepend_paths)
@@ -344,7 +488,17 @@ class JobManager:
         else:
             kwargs["start_new_session"] = True
 
-        proc = subprocess.Popen(argv, **kwargs)
+        try:
+            proc = subprocess.Popen(argv, **kwargs)
+        except Exception as exc:
+            job.append_stream("stderr", f"启动进程失败: {exc}\n".encode("utf-8", errors="replace"))
+            job.try_mark_terminal_state("failed", -1)
+            job.release_lease_once()
+            job.done_event.set()
+            with self._lock:
+                self._prune_completed_locked()
+            raise
+
         with job.lock:
             job.proc = proc
             job.pid = proc.pid
@@ -371,28 +525,45 @@ class JobManager:
             t_err = threading.Thread(target=_pump, args=(proc.stderr, "stderr"), daemon=True)
             t_out.start()
             t_err.start()
+            rc = -1
             try:
-                rc = proc.wait(timeout=job.timeout_seconds)
-            except subprocess.TimeoutExpired:
+                try:
+                    if job.timeout_seconds <= 0:
+                        rc = proc.wait()
+                    else:
+                        rc = proc.wait(timeout=job.timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    with job.lock:
+                        job.timed_out = True
+                    _terminate_process_tree(proc)
+                    try:
+                        rc = proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        rc = -1
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+            finally:
                 with job.lock:
-                    job.timed_out = True
-                _terminate_process_tree(proc)
-                rc = proc.wait()
-            t_out.join(timeout=2.0)
-            t_err.join(timeout=2.0)
-            with job.lock:
-                job.exit_code = rc
-                job.ended_at = _iso_now()
-                job.end_mono = time.monotonic()
-                if job.cancelled:
-                    job.status = "cancelled"
-                elif job.timed_out:
-                    job.status = "timeout"
+                    cancelled = job.cancelled
+                    timed_out = job.timed_out
+                if cancelled:
+                    final_status = "cancelled"
+                    hint = None
+                elif timed_out:
+                    final_status = "timeout"
+                    hint = "命令已超时并尝试终止进程树，但此前产生的磁盘/设备/外部副作用可能未回滚，重试前请先核对现场状态。"
                 elif rc == 0:
-                    job.status = "succeeded"
+                    final_status = "succeeded"
+                    hint = None
                 else:
-                    job.status = "failed"
-            job.done_event.set()
+                    final_status = "failed"
+                    hint = None
+                job.try_mark_terminal_state(final_status, rc, hint)
+                job.populate_result_once()
+                job.release_lease_once()
+                job.done_event.set()
+                with self._lock:
+                    self._prune_completed_locked()
 
         threading.Thread(target=_waiter, daemon=True).start()
         return job
@@ -415,6 +586,13 @@ class JobManager:
         if proc is not None:
             _terminate_process_tree(proc)
         job.done_event.wait(timeout=5.0)
+        if job.try_mark_terminal_state("cancelled", -1):
+            job.append_stream("stderr", "取消任务时未检测到可结束的活动进程，已强制标记为已取消。\n".encode("utf-8"))
+            job.populate_result_once()
+            job.release_lease_once()
+            job.done_event.set()
+            with self._lock:
+                self._prune_completed_locked()
         with job.lock:
             return {
                 "found": True,

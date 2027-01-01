@@ -11,11 +11,13 @@ from mcp_agent_core.tools import ToolExecutor, TOOL_DEFINITIONS
 
 
 class FileboxToolsTests(unittest.TestCase):
-    def test_tools_list_has_10_tools(self):
+    def test_tools_list_has_15_tools(self):
         names = [t["name"] for t in TOOL_DEFINITIONS]
-        self.assertEqual(len(names), 10)
+        self.assertEqual(len(names), 15)
         self.assertIn("filebox_upload", names)
         self.assertIn("filebox_download", names)
+        for new_tool in ("job_wait", "list_jobs", "list_skills", "read_skill", "import_skill"):
+            self.assertIn(new_tool, names)
 
     def test_path_traversal_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
