@@ -27,10 +27,11 @@ public sealed class ToolAliasMetadataTests
             using var doc = JsonDocument.Parse(json);
             var tools = doc.RootElement.GetProperty("tools").EnumerateArray().ToList();
 
-            Assert.Equal(11, tools.Count);
+            Assert.Equal(16, tools.Count);
             var expectedOrder = new[]
             {
-                "run_command", "job_status", "job_output", "job_cancel",
+                "run_command", "job_wait", "list_jobs", "list_skills", "read_skill", "import_skill",
+                "job_status", "job_output", "job_cancel",
                 "list_dir", "read_file", "write_file", "agent_write_file",
                 "apply_patch", "filebox_upload", "filebox_download"
             };

@@ -396,9 +396,14 @@ public sealed class FileboxTransferTests : IDisposable
         using var doc = JsonDocument.Parse(json);
         var tools = doc.RootElement.GetProperty("tools").EnumerateArray().Select(t => t.GetProperty("name").GetString()).ToList();
 
-        Assert.Equal(11, tools.Count);
+        Assert.Equal(16, tools.Count);
         Assert.Contains("filebox_upload", tools);
         Assert.Contains("filebox_download", tools);
+        Assert.Contains("job_wait", tools);
+        Assert.Contains("list_jobs", tools);
+        Assert.Contains("list_skills", tools);
+        Assert.Contains("read_skill", tools);
+        Assert.Contains("import_skill", tools);
 
         var badArgs = JsonDocument.Parse("{\"path\":\"../outside.txt\"}").RootElement;
         var resJson = JsonSerializer.Serialize(exec.CallToolAsync("filebox_upload", badArgs, "test").Result);

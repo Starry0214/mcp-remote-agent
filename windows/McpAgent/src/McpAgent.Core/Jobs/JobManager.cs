@@ -27,6 +27,20 @@ public sealed class ManagedJob : INotifyPropertyChanged
     public DateTimeOffset? EndedAt { get; set; }
     public bool TimedOut { get; set; }
     public bool Cancelled { get; set; }
+    public string SessionId { get; init; } = "";
+    public string? LockKey { get; init; }
+    public string? LeaseToken { get; init; }
+    public string? ResultFileFullPath { get; init; }
+    public string? ResultFileDisplay { get; init; }
+    public bool ResultFilePreExists { get; init; }
+    public DateTimeOffset? ResultFilePreMtimeUtc { get; init; }
+    public long? ResultFilePreSize { get; init; }
+    public string? ResultFilePreSha256 { get; init; }
+    public string? ResultStatus { get; set; }
+    public string? ResultContent { get; set; }
+    public bool ResultTruncated { get; set; }
+    public string? ResultError { get; set; }
+    public string? PartialSideEffectHint { get; set; }
     public bool StdoutTruncated { get; private set; }
     public bool StderrTruncated { get; private set; }
     public long StdoutTotalBytes { get; private set; }
@@ -37,6 +51,45 @@ public sealed class ManagedJob : INotifyPropertyChanged
     internal Process? ProcessRef { get; set; }
     internal WindowsJobObject? JobObjectRef { get; set; }
     internal Func<bool>? ExternalCancelCallback { get; set; }
+    internal Action? ReleaseLeaseCallback { get; set; }
+    internal Action<ManagedJob>? PopulateResultFileCallback { get; set; }
+    private readonly object _stateLock = new();
+    private readonly object _resultLock = new();
+    private int _leaseReleased;
+    private bool _resultPopulated;
+
+    internal bool TryMarkTerminalState(string status, int exitCode, string? partialSideEffectHint = null)
+    {
+        lock (_stateLock)
+        {
+            if (Status is "succeeded" or "failed" or "cancelled" or "timeout")
+                return false;
+            ExitCode = exitCode;
+            EndedAt = DateTimeOffset.UtcNow;
+            Status = status;
+            if (!string.IsNullOrEmpty(partialSideEffectHint))
+                PartialSideEffectHint = partialSideEffectHint;
+            return true;
+        }
+    }
+
+    internal void ReleaseLeaseOnce()
+    {
+        if (Interlocked.Exchange(ref _leaseReleased, 1) == 0)
+        {
+            try { ReleaseLeaseCallback?.Invoke(); } catch { }
+        }
+    }
+
+    internal void PopulateResultOnce()
+    {
+        lock (_resultLock)
+        {
+            if (_resultPopulated) return;
+            _resultPopulated = true;
+            try { PopulateResultFileCallback?.Invoke(this); } catch { }
+        }
+    }
 
     public long DurationMs => Math.Max(0L, (long)(((EndedAt ?? DateTimeOffset.UtcNow) - StartedAt).TotalMilliseconds));
     public string CategoryLabel => TaskCategoryBuilder.Classify(this).Label;
@@ -139,6 +192,23 @@ public sealed class ManagedJob : INotifyPropertyChanged
         }
     }
 
+    public (string Stdout, string Stderr, string NextCursor, int StdoutCursor, int StderrCursor, bool HasMore, bool StdoutTruncated, bool StderrTruncated) ReadSliceDetailed(int outCursor, int errCursor, int maxChunk = 65536)
+    {
+        lock (_sync)
+        {
+            outCursor = Math.Clamp(outCursor, 0, _stdout.Count);
+            errCursor = Math.Clamp(errCursor, 0, _stderr.Count);
+            int outTake = Math.Min(maxChunk, _stdout.Count - outCursor);
+            int errTake = Math.Min(maxChunk, _stderr.Count - errCursor);
+            var outText = outTake > 0 ? Encoding.UTF8.GetString(_stdout.Skip(outCursor).Take(outTake).ToArray()) : "";
+            var errText = errTake > 0 ? Encoding.UTF8.GetString(_stderr.Skip(errCursor).Take(errTake).ToArray()) : "";
+            int nOut = outCursor + outTake;
+            int nErr = errCursor + errTake;
+            bool hasMore = nOut < _stdout.Count || nErr < _stderr.Count;
+            return (outText, errText, $"{nOut}:{nErr}", nOut, nErr, hasMore, StdoutTruncated, StderrTruncated);
+        }
+    }
+
     internal string ReadStderrSnapshot()
     {
         lock (_sync)
@@ -172,7 +242,11 @@ public sealed class ManagedJob : INotifyPropertyChanged
         timed_out = TimedOut,
         cancelled = Cancelled,
         timeout_seconds = TimeoutSeconds,
-        remaining_seconds = RemainingSeconds
+        remaining_seconds = RemainingSeconds,
+        session_id = string.IsNullOrEmpty(SessionId) ? null : SessionId,
+        lock_key = LockKey,
+        result_status = ResultStatus,
+        partial_side_effect_hint = PartialSideEffectHint
     };
 }
 
@@ -283,7 +357,16 @@ public sealed class OutputLineDecoder
 public sealed class JobManager
 {
     private readonly ConcurrentDictionary<string, ManagedJob> _jobs = new();
+    private readonly object _startLock = new();
     private readonly int _maxOutputBytes;
+    private static readonly System.Text.RegularExpressions.Regex SessionIdPattern =
+        new(@"^[A-Za-z0-9._-]{1,128}\z", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    public int MaxRunningJobs { get; set; } = 32;
+    public int MaxCompletedJobsRetained { get; set; } = 200;
+
+    public static bool IsValidSessionId(string? sessionId)
+        => !string.IsNullOrEmpty(sessionId) && SessionIdPattern.IsMatch(sessionId);
 
     static JobManager()
     {
@@ -358,6 +441,54 @@ public sealed class JobManager
     public IReadOnlyList<ManagedJob> ListAll() => _jobs.Values.OrderByDescending(j => j.StartedAt).ToList();
     public ManagedJob? GetJob(string jobId) => _jobs.TryGetValue(jobId, out var j) ? j : null;
 
+    public (IReadOnlyList<ManagedJob> Jobs, bool SessionFilterApplied, string? Reason) ListJobs(
+        string? sessionId,
+        bool sessionOnly = true,
+        string? status = "all",
+        int limit = 20)
+    {
+        int clampedLimit = Math.Clamp(limit, 1, 100);
+        var normalizedStatus = (status ?? "all").Trim().ToLowerInvariant();
+        IEnumerable<ManagedJob> query = _jobs.Values;
+
+        bool sessionFilterApplied = false;
+        string? reason = null;
+        if (sessionOnly)
+        {
+            if (IsValidSessionId(sessionId))
+            {
+                query = query.Where(j => string.Equals(j.SessionId, sessionId, StringComparison.Ordinal));
+                sessionFilterApplied = true;
+            }
+            else
+            {
+                reason = "missing_session_id";
+            }
+        }
+
+        if (normalizedStatus == "running")
+        {
+            query = query.Where(j => j.Status is "queued" or "running");
+        }
+
+        var list = query.OrderByDescending(j => j.StartedAt).Take(clampedLimit).ToList();
+        return (list, sessionFilterApplied, reason);
+    }
+
+    private void PruneCompletedJobs()
+    {
+        if (MaxCompletedJobsRetained <= 0) return;
+        var finished = _jobs.Values
+            .Where(j => j.Status is "succeeded" or "failed" or "cancelled" or "timeout")
+            .OrderBy(j => j.EndedAt ?? j.StartedAt)
+            .ToList();
+        int toRemove = finished.Count - MaxCompletedJobsRetained;
+        for (int i = 0; i < toRemove; i++)
+        {
+            _jobs.TryRemove(finished[i].JobId, out _);
+        }
+    }
+
     public ManagedJob RegisterExternalJob(
         string toolName,
         string description,
@@ -389,11 +520,10 @@ public sealed class JobManager
         if (job is null) return;
         if (!string.IsNullOrEmpty(stdoutLine)) job.AppendStdout(stdoutLine);
         if (!string.IsNullOrEmpty(stderrLine)) job.AppendStderr(stderrLine);
-        job.ExitCode = exitCode;
         job.Cancelled = status == "cancelled";
-        job.EndedAt = DateTimeOffset.UtcNow;
-        job.Status = status;
+        job.TryMarkTerminalState(status, exitCode);
         job.Done.TrySetResult(true);
+        PruneCompletedJobs();
     }
 
     public ManagedJob StartCommand(
@@ -407,9 +537,21 @@ public sealed class JobManager
         IReadOnlyDictionary<string, string>? callerEnv = null,
         string? fallbackOutputEncoding = "auto",
         bool autoJavaUtf8 = true,
-        bool autoAdbDiagnostics = true)
+        bool autoAdbDiagnostics = true,
+        string? sessionId = null,
+        string? lockKey = null,
+        string? leaseToken = null,
+        string? resultFileFullPath = null,
+        string? resultFileDisplay = null,
+        bool resultFilePreExists = false,
+        DateTimeOffset? resultFilePreMtimeUtc = null,
+        long? resultFilePreSize = null,
+        string? resultFilePreSha256 = null,
+        Action? releaseLeaseCallback = null,
+        Action<ManagedJob>? populateResultFileCallback = null)
     {
         int effectiveTimeout = timeoutSeconds <= 0 ? 0 : timeoutSeconds;
+        var validSessionId = IsValidSessionId(sessionId) ? sessionId! : "";
         var (exe, args, resolvedShell, extraEnv, prependPaths) = ResolveShell(shell, command);
         var job = new ManagedJob
         {
@@ -420,11 +562,27 @@ public sealed class JobManager
             Shell = resolvedShell,
             TimeoutSeconds = effectiveTimeout,
             ClientName = clientName,
+            SessionId = validSessionId,
+            LockKey = lockKey,
+            LeaseToken = leaseToken,
+            ResultFileFullPath = resultFileFullPath,
+            ResultFileDisplay = resultFileDisplay,
+            ResultFilePreExists = resultFilePreExists,
+            ResultFilePreMtimeUtc = resultFilePreMtimeUtc,
+            ResultFilePreSize = resultFilePreSize,
+            ResultFilePreSha256 = resultFilePreSha256,
+            ReleaseLeaseCallback = releaseLeaseCallback,
+            PopulateResultFileCallback = populateResultFileCallback,
             MaxBufferBytes = _maxOutputBytes,
             Status = "running",
             Notes = AdbDiagnostics.DetectBackgroundAmpersandNote(command)
         };
-        _jobs[job.JobId] = job;
+        lock (_startLock)
+        {
+            if (ActiveCount + QueuedCount >= MaxRunningJobs)
+                throw new InvalidOperationException($"已达到最大并发运行任务数上限 ({MaxRunningJobs})，请等待现有任务完成或取消后再试。");
+            _jobs[job.JobId] = job;
+        }
 
         var psi = new ProcessStartInfo
         {
@@ -473,12 +631,18 @@ public sealed class JobManager
             }
         }
 
-        // 4. Caller env (highest priority)
+        // 4. Caller env (highest priority for user vars)
         if (callerEnv is not null)
         {
             foreach (var (k, v) in callerEnv)
                 psi.Environment[k] = v;
         }
+
+        // 5. Authoritative MCP_SESSION_ID (double-validated, never spoofable by callerEnv)
+        if (!string.IsNullOrEmpty(validSessionId))
+            psi.Environment["MCP_SESSION_ID"] = validSessionId;
+        else
+            psi.Environment.Remove("MCP_SESSION_ID");
 
         if (prependPaths.Count > 0)
         {
@@ -502,15 +666,15 @@ public sealed class JobManager
         catch (Exception ex)
         {
             job.AppendStderr($"启动进程失败: {ex.Message}");
-            job.ExitCode = -1;
-            job.EndedAt = DateTimeOffset.UtcNow;
-            job.Status = "failed";
+            job.TryMarkTerminalState("failed", -1);
             job.ProcessRef = null;
             job.JobObjectRef = null;
-            job.Done.TrySetResult(true);
             try { proc.Kill(entireProcessTree: true); } catch { }
             try { jobObj.Dispose(); } catch { }
             try { proc.Dispose(); } catch { }
+            job.ReleaseLeaseOnce();
+            job.Done.TrySetResult(true);
+            PruneCompletedJobs();
             throw;
         }
 
@@ -535,17 +699,22 @@ public sealed class JobManager
             {
                 job.TimedOut = true;
                 TerminateTree(job);
-                try { await proc.WaitForExitAsync().ConfigureAwait(false); } catch { }
+                using var killWaitCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try { await proc.WaitForExitAsync(killWaitCts.Token).ConfigureAwait(false); } catch { }
             }
             finally
             {
                 try { await Task.WhenAll(outTask, errTask).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
-                job.ExitCode = proc.HasExited ? proc.ExitCode : -1;
-                job.EndedAt = DateTimeOffset.UtcNow;
-                job.Status = job.Cancelled ? "cancelled"
+                int exitCode = -1;
+                try { exitCode = proc.HasExited ? proc.ExitCode : -1; } catch { }
+                var finalStatus = job.Cancelled ? "cancelled"
                     : job.TimedOut ? "timeout"
-                    : job.ExitCode == 0 ? "succeeded"
+                    : exitCode == 0 ? "succeeded"
                     : "failed";
+                string? sideEffectHint = job.TimedOut
+                    ? "命令已超时并尝试终止进程树，但此前产生的磁盘/设备/外部副作用可能未回滚，重试前请先核对现场状态。"
+                    : null;
+                job.TryMarkTerminalState(finalStatus, exitCode, sideEffectHint);
 
                 if (AdbDiagnostics.ShouldTrigger(autoAdbDiagnostics, job.Cancelled, job.TimedOut, job.ExitCode, job.ReadStderrSnapshot(), job.Command) &&
                     Interlocked.Exchange(ref job.DiagnosticsTriggered, 1) == 0)
@@ -568,9 +737,12 @@ public sealed class JobManager
                     }
                 }
 
+                job.PopulateResultOnce();
+                job.ReleaseLeaseOnce();
                 job.Done.TrySetResult(true);
-                jobObj.Dispose();
-                proc.Dispose();
+                PruneCompletedJobs();
+                try { jobObj.Dispose(); } catch { }
+                try { proc.Dispose(); } catch { }
             }
         });
 
@@ -602,15 +774,15 @@ public sealed class JobManager
 
         TerminateTree(job);
         job.Done.Task.Wait(TimeSpan.FromSeconds(5));
-        if (job.Status is "queued" or "running")
+        if (job.TryMarkTerminalState("cancelled", -1))
         {
             job.AppendStderr("取消任务时未检测到可结束的活动进程，已强制标记为已取消。");
-            job.ExitCode = -1;
-            job.EndedAt = DateTimeOffset.UtcNow;
-            job.Status = "cancelled";
             job.ProcessRef = null;
             job.JobObjectRef = null;
+            job.PopulateResultOnce();
+            job.ReleaseLeaseOnce();
             job.Done.TrySetResult(true);
+            PruneCompletedJobs();
         }
         return new { found = true, job_id = jobId, description = job.Description, status = job.Status, already_finished = false, cancelled = true, exit_code = job.ExitCode };
     }

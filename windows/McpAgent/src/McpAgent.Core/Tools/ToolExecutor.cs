@@ -5,6 +5,7 @@ using McpAgent.Core.Audit;
 using McpAgent.Core.Config;
 using McpAgent.Core.Jobs;
 using McpAgent.Core.Security;
+using McpAgent.Core.Skills;
 using McpAgent.Core.Transfer;
 
 namespace McpAgent.Core.Tools;
@@ -16,6 +17,8 @@ public sealed class ToolExecutor
     public JobManager Jobs { get; }
     public AuditLogger Audit { get; }
     public FileTransferService Transfers { get; }
+    public SkillStore Skills { get; }
+    public ResourceLeaseManager Leases { get; }
     public bool Paused { get; set; }
     public Func<string, string, string, bool>? ConfirmCallback { get; set; }
 
@@ -26,6 +29,8 @@ public sealed class ToolExecutor
         Guard = new WorkspaceGuard(config.WorkspaceRoot);
         Jobs = new JobManager(config.MaxOutputBytes);
         Transfers = transfers ?? new FileTransferService(config);
+        Skills = new SkillStore(config.WorkspaceRoot);
+        Leases = new ResourceLeaseManager();
         Directory.CreateDirectory(AgentConfig.DefaultBackupDir);
     }
 
@@ -33,6 +38,7 @@ public sealed class ToolExecutor
     {
         Config.WorkspaceRoot = newRoot;
         Guard = new WorkspaceGuard(newRoot);
+        Skills.UpdateWorkspaceRoot(newRoot);
     }
 
     private static object MakeAnnotations(bool readOnly, bool destructive, bool idempotent, bool openWorld) => new
@@ -73,11 +79,94 @@ public sealed class ToolExecutor
                     {
                         command = new { type = "string", description = "要执行的命令字符串。" },
                         cwd = new { type = "string", description = "命令工作目录（默认 '.'，默认相对工作区；FullAccess 权限档支持绝对路径、UNC 路径与 .. 跨工作区路径。）" },
-                        timeout_seconds = new { type = "integer", description = "超时秒数。同步模式默认 30、范围 1-600；后台模式（background=true）缺省或 0 表示不限时，显式传 1-600 仍生效。" },
+                        timeout_seconds = new { type = "integer", minimum = 0, maximum = 600, @default = 30, description = "超时秒数。同步模式默认 30、范围 1-600；后台模式（background=true）缺省或 0 表示不限时，显式传 1-600 仍生效。" },
                         shell = new { type = "string", @enum = new[] { "auto", "powershell", "pwsh", "cmd", "bash" }, @default = "auto", description = "执行 shell：auto 默认 Windows PowerShell；bash 使用内嵌/系统 Git Bash。" },
                         background = new { type = "boolean", description = "是否立即转入后台执行（后台模式默认不限时，仍可用 job_cancel 立即终止）。" },
                         description = new { type = "string", description = "一句话业务描述（建议 ≤ 80 字），例如「运行 C# 单元测试」「构建 Windows 桌面端并打包」「检查远程网关状态」。显示在任务列表的「任务描述」列，优先于自动推断。" },
-                        env = new { type = "object", description = "可选环境变量映射（string->string，最多 32 项，最高优先级覆盖），例如 {\"MSYS_NO_PATHCONV\":\"1\"}。" }
+                        env = new { type = "object", description = "可选环境变量映射（string->string，最多 32 项，最高优先级覆盖），例如 {\"MSYS_NO_PATHCONV\":\"1\"}。" },
+                        result_file = new { type = "string", description = "可选：命令退出后自动回读的结果文件路径（上限 64 KiB UTF-8，严格限定在工作区内，禁止敏感文件与符号链接）。" },
+                        lock_key = new { type = "string", description = "可选：并发资源锁键（^[A-Za-z0-9:._-]{1,128}$），同一时刻仅允许一个持有者执行。" },
+                        lock_timeout_seconds = new { type = "integer", minimum = 0, maximum = 30, @default = 0, description = "可选：等待资源锁的最长秒数（默认 0 立即失败，范围 0-30）。" }
+                    }
+                }
+            },
+            new
+            {
+                name = "job_wait",
+                title = "长轮询等待任务",
+                description = "长轮询等待后台任务完成或返回增量输出（默认 20 秒，上限 40 秒），退出时自动回读 result_file。",
+                annotations = MakeAnnotations(readOnly: true, destructive: false, idempotent: true, openWorld: false),
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "job_id" },
+                    properties = new
+                    {
+                        job_id = new { type = "string" },
+                        wait_seconds = new { type = "integer", minimum = 1, maximum = 40, @default = 20, description = "最长等待秒数（默认 20，范围 1-40）。" },
+                        cursor = new { type = "string", @default = "0:0" },
+                        max_chunk_bytes = new { type = "integer", minimum = 256, maximum = 262144, @default = 65536 }
+                    }
+                }
+            },
+            new
+            {
+                name = "list_jobs",
+                title = "列出任务",
+                description = "列出当前会话或全部后台任务（按启动时间倒序，limit 上限 100）。",
+                annotations = MakeAnnotations(readOnly: true, destructive: false, idempotent: true, openWorld: false),
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        session_only = new { type = "boolean", @default = true, description = "是否仅返回当前会话的任务（缺少 session_id 时自动回退全部并在 reason 中说明）。" },
+                        status = new { type = "string", @enum = new[] { "running", "all" }, @default = "all" },
+                        limit = new { type = "integer", minimum = 1, maximum = 100, @default = 20, description = "返回条数上限（1-100）。" }
+                    }
+                }
+            },
+            new
+            {
+                name = "list_skills",
+                title = "列出本地 Skills",
+                description = "列出工作区 .mcp-skills/ 下的所有已安装 Skill 摘要。",
+                annotations = MakeAnnotations(readOnly: true, destructive: false, idempotent: true, openWorld: false),
+                inputSchema = new { type = "object", properties = new { } }
+            },
+            new
+            {
+                name = "read_skill",
+                title = "读取 Skill 内容",
+                description = "读取指定 Skill 的 SKILL.md 或包内相对文件（严格锁定在 .mcp-skills/<name>/ 下，拒绝敏感文件与符号链接）。",
+                annotations = MakeAnnotations(readOnly: true, destructive: false, idempotent: true, openWorld: false),
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "name" },
+                    properties = new
+                    {
+                        name = new { type = "string" },
+                        file = new { type = "string", @default = "SKILL.md", description = "包内相对路径（默认 SKILL.md）。" }
+                    }
+                }
+            },
+            new
+            {
+                name = "import_skill",
+                title = "导入 Skill 包",
+                description = "从本地目录或 .zip 导入 Skill 到 .mcp-skills/，含 Zip-Slip/符号链接/大小/密钥扫描安全校验。",
+                annotations = MakeAnnotations(readOnly: false, destructive: true, idempotent: false, openWorld: false),
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "source_path" },
+                    properties = new
+                    {
+                        source_path = new { type = "string", description = "源目录或 .zip 路径。" },
+                        name = new { type = "string", description = "可选覆盖 Skill 名称（^[a-z0-9][a-z0-9-]{0,62}$）。" },
+                        overwrite = new { type = "boolean", @default = false },
+                        allow_secret_warnings = new { type = "boolean", @default = false }
                     }
                 }
             },
@@ -184,7 +273,7 @@ public sealed class ToolExecutor
         }
     };
 
-    public async Task<object> CallToolAsync(string name, JsonElement args, string clientName, string requestId = "")
+    public async Task<object> CallToolAsync(string name, JsonElement args, string clientName, string requestId = "", string sessionId = "")
     {
         var start = DateTimeOffset.UtcNow;
         if (Paused)
@@ -193,8 +282,8 @@ public sealed class ToolExecutor
             return ErrResult("桌面端当前已暂停接收新任务。");
         }
 
-        bool isReadTool = name is "list_dir" or "read_file" or "job_status" or "job_output";
-        bool isWriteOrCmd = name is "write_file" or "agent_write_file" or "apply_patch" or "run_command" or "filebox_upload" or "filebox_download";
+        bool isReadTool = name is "list_dir" or "read_file" or "job_status" or "job_output" or "job_wait" or "list_jobs" or "list_skills" or "read_skill";
+        bool isWriteOrCmd = name is "write_file" or "agent_write_file" or "apply_patch" or "run_command" or "filebox_upload" or "filebox_download" or "import_skill";
         var trace = new CallTrace
         {
             IsPathTool = IsPathTool(name),
@@ -236,10 +325,15 @@ public sealed class ToolExecutor
                 "write_file" => HandleWriteFile(args, trace),
                 "agent_write_file" => HandleWriteFile(args, trace),
                 "apply_patch" => HandleApplyPatch(args, trace),
-                "run_command" => await HandleRunCommandAsync(args, clientName, trace),
+                "run_command" => await HandleRunCommandAsync(args, clientName, trace, sessionId),
                 "job_status" => HandleJobStatus(args),
                 "job_output" => HandleJobOutput(args),
+                "job_wait" => await HandleJobWaitAsync(args),
+                "list_jobs" => HandleListJobs(args, sessionId),
                 "job_cancel" => HandleJobCancel(args),
+                "list_skills" => new { skills = Skills.ListSkills() },
+                "read_skill" => HandleReadSkill(args),
+                "import_skill" => HandleImportSkill(args, trace, clientName, requestId),
                 "filebox_upload" => HandleFileboxUpload(args, clientName, trace),
                 "filebox_download" => HandleFileboxDownload(args, clientName, trace),
                 _ => throw new PolicyViolationException($"未知工具: {name}", "tool")
@@ -247,6 +341,35 @@ public sealed class ToolExecutor
             var ms = (long)(DateTimeOffset.UtcNow - start).TotalMilliseconds;
             Audit.Log("INFO", "tool", BuildAuditSummary(clientName, trace), name, requestId, "ok", ms);
             return OkResult(payload);
+        }
+        catch (SkillSecurityException ex)
+        {
+            var ms = (long)(DateTimeOffset.UtcNow - start).TotalMilliseconds;
+            Audit.Log("WARN", "skill", BuildAuditSummary(clientName, trace, $"{ex.Code}: {ex.Message}"), name, requestId, "blocked", ms);
+            var errPayload = new
+            {
+                ok = false,
+                error_code = ex.Code,
+                message = SecurityRedactor.Redact(ex.Message),
+                warnings = ex.Warnings
+            };
+            return new
+            {
+                content = new[] { new { type = "text", text = JsonSerializer.Serialize(errPayload, new JsonSerializerOptions { WriteIndented = true }) } },
+                structuredContent = errPayload,
+                isError = true
+            };
+        }
+        catch (StructuredToolErrorException ex)
+        {
+            var ms = (long)(DateTimeOffset.UtcNow - start).TotalMilliseconds;
+            Audit.Log("WARN", ex.Category, BuildAuditSummary(clientName, trace, $"{ex.Code}: {ex.Message}"), name, requestId, "blocked", ms);
+            return new
+            {
+                content = new[] { new { type = "text", text = JsonSerializer.Serialize(ex.Payload, new JsonSerializerOptions { WriteIndented = true }) } },
+                structuredContent = ex.Payload,
+                isError = true
+            };
         }
         catch (PolicyViolationException ex)
         {
@@ -552,8 +675,40 @@ public sealed class ToolExecutor
         return result;
     }
 
-    private async Task<object> HandleRunCommandAsync(JsonElement args, string clientName, CallTrace trace)
+    private const double CombinedSyncDeadlineSeconds = 45.0;
+    private const int MaxResultFileBytes = 64 * 1024;
+
+    private sealed class StructuredToolErrorException : Exception
     {
+        public string Code { get; }
+        public object Payload { get; }
+        public string Category { get; }
+
+        public StructuredToolErrorException(string code, string message, object payload, string category = "tool")
+            : base(message)
+        {
+            Code = code;
+            Payload = payload;
+            Category = category;
+        }
+    }
+
+    private static string? ComputeFileSha256(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<object> HandleRunCommandAsync(JsonElement args, string clientName, CallTrace trace, string sessionId = "")
+    {
+        var callStartMs = Environment.TickCount64;
         var command = args.GetProperty("command").GetString() ?? "";
         if (string.IsNullOrWhiteSpace(command)) throw new PolicyViolationException("command 不能为空");
         var cwdRel = args.TryGetProperty("cwd", out var c) ? c.GetString() : ".";
@@ -565,26 +720,173 @@ public sealed class ToolExecutor
         int timeout = JobManager.ResolveTimeoutSeconds(bg, requestedTimeout, Config.DefaultTimeoutSeconds, Config.MaxTimeoutSeconds);
         var shell = args.TryGetProperty("shell", out var s) ? s.GetString() ?? Config.DefaultShell : Config.DefaultShell;
         IReadOnlyDictionary<string, string>? callerEnv = args.TryGetProperty("env", out var envEl) ? ValidateAndParseEnv(envEl) : null;
-
         var explicitDesc = TaskDescriptionBuilder.NormalizeExplicitDescription(args.TryGetProperty("description", out var descEl) && descEl.ValueKind == JsonValueKind.String ? descEl.GetString() : null);
-        var job = Jobs.StartCommand(
-            command,
-            cwdFull,
-            Guard.RelativeDisplay(cwdFull),
-            shell,
-            timeout,
-            clientName,
-            string.IsNullOrEmpty(explicitDesc) ? null : explicitDesc,
-            callerEnv,
-            Config.FallbackOutputEncoding,
-            Config.AutoJavaUtf8,
-            Config.AutoAdbDiagnostics);
-        if (bg) return new { job_id = job.JobId, description = job.Description, status = "running", pid = job.Pid, cwd = job.Cwd, shell = job.Shell, timeout_seconds = job.TimeoutSeconds, remaining_seconds = job.RemainingSeconds };
 
-        var waitSec = timeout <= 0 ? 25 : Math.Min(timeout + 2, 25);
-        var finished = await Task.WhenAny(job.Done.Task, Task.Delay(TimeSpan.FromSeconds(waitSec)));
+        string? resultFileFull = null;
+        string? resultFileDisplay = null;
+        bool resultPreExists = false;
+        DateTimeOffset? resultPreMtime = null;
+        long? resultPreSize = null;
+        string? resultPreSha256 = null;
+        if (args.TryGetProperty("result_file", out var rfEl) && rfEl.ValueKind == JsonValueKind.String)
+        {
+            var rawRf = rfEl.GetString();
+            if (!string.IsNullOrWhiteSpace(rawRf))
+            {
+                var absTarget = Path.GetFullPath(Path.IsPathRooted(rawRf) ? rawRf : Path.Combine(cwdFull, rawRf));
+                if (!Guard.IsInsideWorkspace(absTarget))
+                    throw new PolicyViolationException($"result_file 必须位于工作区内: {rawRf}", "path");
+                var relToRoot = Path.GetRelativePath(Guard.RootPath, absTarget);
+                resultFileFull = Guard.ResolvePath(relToRoot, allowRoot: false, mustExist: false, allowOutsideWorkspace: false);
+                if (SkillStore.IsSensitiveFileName(resultFileFull))
+                    throw new PolicyViolationException($"禁止将敏感文件作为 result_file: {rawRf}", "path");
+                SkillStore.EnsureNoReparsePointInChain(Guard.RootPath, resultFileFull);
+                resultFileDisplay = Guard.RelativeDisplay(resultFileFull);
+                if (File.Exists(resultFileFull))
+                {
+                    var fi = new FileInfo(resultFileFull);
+                    resultPreExists = true;
+                    resultPreMtime = fi.LastWriteTimeUtc;
+                    resultPreSize = fi.Length;
+                    resultPreSha256 = ComputeFileSha256(resultFileFull);
+                }
+            }
+        }
+
+        string? lockKey = args.TryGetProperty("lock_key", out var lkEl) && lkEl.ValueKind == JsonValueKind.String ? lkEl.GetString() : null;
+        if (string.IsNullOrWhiteSpace(lockKey)) lockKey = null;
+        int lockTimeoutSec = args.TryGetProperty("lock_timeout_seconds", out var ltEl) && ltEl.ValueKind == JsonValueKind.Number
+            ? Math.Clamp(ltEl.GetInt32(), 0, 30)
+            : 0;
+        string? leaseToken = null;
+        if (lockKey is not null)
+        {
+            var leaseRes = await Leases.AcquireAsync(
+                lockKey,
+                sessionId,
+                $"pending_{Guid.NewGuid():N}",
+                ResourceLeaseManager.ComputeTtl(timeout),
+                TimeSpan.FromSeconds(lockTimeoutSec)).ConfigureAwait(false);
+            if (!leaseRes.Acquired)
+            {
+                var code = leaseRes.ErrorCode ?? "LOCK_BUSY";
+                var msg = leaseRes.Message ?? $"资源锁 {lockKey} 正忙";
+                var busyPayload = new
+                {
+                    ok = false,
+                    error_code = code,
+                    lock_key = leaseRes.LockKey,
+                    holder_job_id = leaseRes.HolderJobId,
+                    holder_session_id = leaseRes.HolderSessionId,
+                    retry_after_seconds = leaseRes.RetryAfterSeconds,
+                    message = msg
+                };
+                throw new StructuredToolErrorException(code, msg, busyPayload, "lock");
+            }
+            lockKey = leaseRes.LockKey;
+            leaseToken = leaseRes.LeaseToken;
+
+            var elapsedAfterLock = (Environment.TickCount64 - callStartMs) / 1000.0;
+            if (!bg && CombinedSyncDeadlineSeconds - elapsedAfterLock < 5.0)
+            {
+                if (leaseToken is not null)
+                    Leases.Release(lockKey, leaseToken);
+                var msg = $"获取资源锁 {lockKey} 后剩余同步预算不足 5 秒，请改用 background=true 或稍后重试。";
+                var budgetPayload = new
+                {
+                    ok = false,
+                    error_code = "LOCK_BUSY",
+                    lock_key = lockKey,
+                    retry_after_seconds = 5,
+                    message = msg
+                };
+                throw new StructuredToolErrorException("LOCK_BUSY", msg, budgetPayload, "lock");
+            }
+        }
+
+        ManagedJob job;
+        try
+        {
+            Action? releaseCb = (lockKey is not null && leaseToken is not null)
+                ? () => Leases.Release(lockKey, leaseToken)
+                : null;
+            Action<ManagedJob>? resultCb = resultFileFull is not null
+                ? PopulateResultFile
+                : null;
+
+            job = Jobs.StartCommand(
+                command,
+                cwdFull,
+                Guard.RelativeDisplay(cwdFull),
+                shell,
+                timeout,
+                clientName,
+                string.IsNullOrEmpty(explicitDesc) ? null : explicitDesc,
+                callerEnv,
+                Config.FallbackOutputEncoding,
+                Config.AutoJavaUtf8,
+                Config.AutoAdbDiagnostics,
+                sessionId: sessionId,
+                lockKey: lockKey,
+                leaseToken: leaseToken,
+                resultFileFullPath: resultFileFull,
+                resultFileDisplay: resultFileDisplay,
+                resultFilePreExists: resultPreExists,
+                resultFilePreMtimeUtc: resultPreMtime,
+                resultFilePreSize: resultPreSize,
+                resultFilePreSha256: resultPreSha256,
+                releaseLeaseCallback: releaseCb,
+                populateResultFileCallback: resultCb);
+
+            if (lockKey is not null && leaseToken is not null)
+                Leases.BindJobId(lockKey, leaseToken, job.JobId);
+        }
+        catch
+        {
+            if (lockKey is not null && leaseToken is not null)
+                Leases.Release(lockKey, leaseToken);
+            throw;
+        }
+
+        if (bg)
+        {
+            return new
+            {
+                job_id = job.JobId,
+                description = job.Description,
+                status = "running",
+                pid = job.Pid,
+                cwd = job.Cwd,
+                shell = job.Shell,
+                timeout_seconds = job.TimeoutSeconds,
+                remaining_seconds = job.RemainingSeconds,
+                lock_key = job.LockKey,
+                result_file = job.ResultFileDisplay,
+                result_status = job.ResultFileDisplay is not null ? "pending" : (string?)null
+            };
+        }
+
+        var elapsedSec = (Environment.TickCount64 - callStartMs) / 1000.0;
+        var remainingBudget = Math.Max(0.0, CombinedSyncDeadlineSeconds - elapsedSec);
+        var desiredWait = timeout <= 0 ? 25 : Math.Min(timeout + 2, 25);
+        var waitSec = Math.Min(desiredWait, (int)Math.Floor(remainingBudget));
+        var finished = waitSec > 0
+            ? await Task.WhenAny(job.Done.Task, Task.Delay(TimeSpan.FromSeconds(waitSec)))
+            : (job.Done.Task.IsCompleted ? job.Done.Task : null);
         if (finished != job.Done.Task)
-            return new { job_id = job.JobId, description = job.Description, status = "running", pid = job.Pid, note = "超出同步等待上限，已转入后台任务。" };
+        {
+            return new
+            {
+                job_id = job.JobId,
+                description = job.Description,
+                status = "running",
+                pid = job.Pid,
+                lock_key = job.LockKey,
+                result_file = job.ResultFileDisplay,
+                result_status = job.ResultFileDisplay is not null ? "pending" : (string?)null,
+                note = "超出同步等待上限，已转入后台任务。请使用 job_wait 继续等待。"
+            };
+        }
 
         var (stdout, stderr, _, _) = job.ReadSlice(0, 0, Math.Min(131072, job.MaxBufferBytes));
         return new
@@ -600,8 +902,159 @@ public sealed class ToolExecutor
             stderr,
             timed_out = job.TimedOut,
             truncated = job.Truncated,
-            duration_ms = job.DurationMs
+            duration_ms = job.DurationMs,
+            lock_key = job.LockKey,
+            result_file = job.ResultFileDisplay,
+            result_status = job.ResultStatus,
+            result_content = job.ResultContent,
+            result_truncated = job.ResultTruncated,
+            result_error = job.ResultError,
+            partial_side_effect_hint = job.PartialSideEffectHint
         };
+    }
+
+    private void PopulateResultFile(ManagedJob job)
+    {
+        var path = job.ResultFileFullPath;
+        if (string.IsNullOrEmpty(path)) return;
+        try
+        {
+            if (SkillStore.IsSensitiveFileName(path))
+            {
+                job.ResultStatus = "error";
+                job.ResultError = "SENSITIVE_FILE_BLOCKED";
+                return;
+            }
+            if (!File.Exists(path))
+            {
+                job.ResultStatus = "missing";
+                return;
+            }
+            SkillStore.EnsureNoReparsePointInChain(Guard.RootPath, path);
+            var fi = new FileInfo(path);
+            bool unchanged = job.ResultFilePreExists
+                && job.ResultFilePreMtimeUtc.HasValue
+                && fi.LastWriteTimeUtc == job.ResultFilePreMtimeUtc.Value
+                && job.ResultFilePreSize.HasValue
+                && fi.Length == job.ResultFilePreSize.Value;
+            if (unchanged && !string.IsNullOrEmpty(job.ResultFilePreSha256))
+            {
+                var curHash = ComputeFileSha256(path);
+                if (!string.IsNullOrEmpty(curHash) && !string.Equals(curHash, job.ResultFilePreSha256, StringComparison.Ordinal))
+                    unchanged = false;
+            }
+            var content = SkillStore.ReadLimitedUtf8(path, MaxResultFileBytes, out var truncated);
+            job.ResultContent = content;
+            job.ResultTruncated = truncated;
+            job.ResultStatus = unchanged ? "stale_warning" : (truncated ? "truncated" : "ok");
+        }
+        catch (SkillSecurityException ex)
+        {
+            job.ResultStatus = "error";
+            job.ResultError = ex.Code;
+        }
+        catch (Exception ex)
+        {
+            job.ResultStatus = "error";
+            job.ResultError = SecurityRedactor.Redact(ex.Message);
+        }
+    }
+
+    private async Task<object> HandleJobWaitAsync(JsonElement args)
+    {
+        var jobId = args.GetProperty("job_id").GetString() ?? "";
+        var job = Jobs.GetJob(jobId);
+        if (job is null)
+        {
+            var msg = $"未找到或已清理任务: {jobId}";
+            var notFoundPayload = new { ok = false, error_code = "JOB_NOT_FOUND", job_id = jobId, message = msg };
+            throw new StructuredToolErrorException("JOB_NOT_FOUND", msg, notFoundPayload, "job");
+        }
+
+        int waitSec = args.TryGetProperty("wait_seconds", out var ws) && ws.ValueKind == JsonValueKind.Number
+            ? Math.Clamp(ws.GetInt32(), 1, 40)
+            : 20;
+        var cursor = args.TryGetProperty("cursor", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() ?? "0:0" : "0:0";
+        var parts = cursor.Split(':');
+        int sc = parts.Length == 2 && int.TryParse(parts[0], out var a) ? a : 0;
+        int ec = parts.Length == 2 && int.TryParse(parts[1], out var b) ? b : 0;
+        int maxChunk = args.TryGetProperty("max_chunk_bytes", out var m) && m.ValueKind == JsonValueKind.Number
+            ? Math.Clamp(m.GetInt32(), 256, 262144)
+            : 65536;
+
+        bool timedOutWaiting = false;
+        if (!job.Done.Task.IsCompleted)
+        {
+            var completed = await Task.WhenAny(job.Done.Task, Task.Delay(TimeSpan.FromSeconds(waitSec))).ConfigureAwait(false);
+            timedOutWaiting = completed != job.Done.Task;
+        }
+
+        var (stdout, stderr, nextCursor, stdoutCursor, stderrCursor, hasMore, stdoutTruncated, stderrTruncated) = job.ReadSliceDetailed(sc, ec, maxChunk);
+        return new
+        {
+            job_id = job.JobId,
+            description = job.Description,
+            status = job.Status,
+            stdout,
+            stderr,
+            next_cursor = nextCursor,
+            stdout_cursor = stdoutCursor,
+            stderr_cursor = stderrCursor,
+            has_more = hasMore,
+            truncated = job.Truncated,
+            stdout_truncated = stdoutTruncated,
+            stderr_truncated = stderrTruncated,
+            exit_code = job.ExitCode,
+            exit_hint = job.ExitHint,
+            diagnostics = job.Diagnostics,
+            timeout_seconds = job.TimeoutSeconds,
+            remaining_seconds = job.RemainingSeconds,
+            timed_out_waiting = timedOutWaiting,
+            lock_key = job.LockKey,
+            result_file = job.ResultFileDisplay,
+            result_status = job.ResultStatus,
+            result_content = job.ResultContent,
+            result_truncated = job.ResultTruncated,
+            result_error = job.ResultError,
+            partial_side_effect_hint = job.PartialSideEffectHint
+        };
+    }
+
+    private object HandleListJobs(JsonElement args, string sessionId)
+    {
+        bool sessionOnly = !args.TryGetProperty("session_only", out var so) || so.ValueKind != JsonValueKind.False;
+        var status = args.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.String ? st.GetString() : "all";
+        int limit = args.TryGetProperty("limit", out var lm) && lm.ValueKind == JsonValueKind.Number ? lm.GetInt32() : 20;
+        var (list, applied, reason) = Jobs.ListJobs(sessionId, sessionOnly, status, limit);
+        return new
+        {
+            jobs = list.Select(j => j.ToStatusDto()).ToList(),
+            count = list.Count,
+            session_filter_applied = applied,
+            reason
+        };
+    }
+
+    private object HandleReadSkill(JsonElement args)
+    {
+        var name = args.GetProperty("name").GetString() ?? "";
+        var file = args.TryGetProperty("file", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString() : null;
+        return Skills.ReadSkill(name, file);
+    }
+
+    private object HandleImportSkill(JsonElement args, CallTrace trace, string clientName, string requestId)
+    {
+        var srcRel = args.GetProperty("source_path").GetString();
+        var srcFull = ResolveToolPath(srcRel, allowRoot: false, mustExist: true, trace);
+        var nameOverride = args.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
+        bool overwrite = args.TryGetProperty("overwrite", out var ow) && ow.ValueKind == JsonValueKind.True;
+        bool allowWarnings = args.TryGetProperty("allow_secret_warnings", out var aw) && aw.ValueKind == JsonValueKind.True;
+        var res = Skills.ImportSkill(srcFull, nameOverride, overwrite, allowWarnings);
+        if (allowWarnings && res.GetType().GetProperty("warnings")?.GetValue(res) is IReadOnlyCollection<SecretWarning> warnings && warnings.Count > 0)
+        {
+            Audit.Log("WARN", "skill", BuildAuditSummary(clientName, trace, $"import_skill allow_secret_warnings bypassed {warnings.Count} warning(s)"), "import_skill", requestId, "warn_bypass");
+        }
+        return res;
     }
 
     private object HandleJobStatus(JsonElement args)
@@ -641,7 +1094,7 @@ public sealed class ToolExecutor
 
     private static bool IsPathTool(string name) => name is
         "list_dir" or "read_file" or "write_file" or "agent_write_file" or "apply_patch"
-        or "filebox_upload" or "filebox_download" or "run_command";
+        or "filebox_upload" or "filebox_download" or "run_command" or "import_skill";
 
     /// <summary>所有工具路径的统一解析入口：仅 FullAccess 放开工作区外路径。</summary>
     private string ResolveToolPath(string? rawPath, bool allowRoot, bool mustExist, CallTrace trace)

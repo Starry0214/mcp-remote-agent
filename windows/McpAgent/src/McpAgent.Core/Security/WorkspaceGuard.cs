@@ -252,14 +252,15 @@ public sealed class WorkspaceGuard
                     if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
                     {
                         var target = info.ResolveLinkTarget(true);
-                        if (target is not null)
+                        if (target is null)
                         {
-                            var resolvedTarget = Path.GetFullPath(target.FullName);
-                            if (!string.Equals(resolvedTarget, RootPath, StringComparison.OrdinalIgnoreCase) &&
-                                !resolvedTarget.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
-                            {
-                                throw new PolicyViolationException($"符号链接/重解析点指向工作区外部: {raw}", "symlink");
-                            }
+                            throw new PolicyViolationException($"无法解析符号链接/重解析点目标，已拒绝访问: {raw}", "symlink");
+                        }
+                        var resolvedTarget = Path.GetFullPath(target.FullName);
+                        if (!string.Equals(resolvedTarget, RootPath, StringComparison.OrdinalIgnoreCase) &&
+                            !resolvedTarget.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new PolicyViolationException($"符号链接/重解析点指向工作区外部: {raw}", "symlink");
                         }
                     }
                 }

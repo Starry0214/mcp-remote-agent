@@ -214,7 +214,9 @@ public sealed class BridgeClient
                 var reqId = root.GetProperty("bridge_req_id").GetString() ?? "";
                 var method = root.GetProperty("method").GetString() ?? "";
                 var prms = root.TryGetProperty("params", out var p) ? p.Clone() : default;
-                var clientName = root.TryGetProperty("client", out var c) && c.TryGetProperty("name", out var cn) ? cn.GetString() ?? "unknown" : "unknown";
+                var clientObj = root.TryGetProperty("client", out var c) ? c : default;
+                var clientName = clientObj.ValueKind == JsonValueKind.Object && clientObj.TryGetProperty("name", out var cn) ? cn.GetString() ?? "unknown" : "unknown";
+                var sessionId = clientObj.ValueKind == JsonValueKind.Object && clientObj.TryGetProperty("session_id", out var sid) ? sid.GetString() ?? "" : "";
                 _ = Task.Run(async () =>
                 {
                     Interlocked.Increment(ref _metrics.RequestsTotal);
@@ -223,7 +225,7 @@ public sealed class BridgeClient
                         object res = method == "tools/list"
                             ? _executor.GetToolsList()
                             : method == "tools/call"
-                                ? await _executor.CallToolAsync(prms.GetProperty("name").GetString() ?? "", prms.TryGetProperty("arguments", out var a) ? a : default, clientName, reqId)
+                                ? await _executor.CallToolAsync(prms.GetProperty("name").GetString() ?? "", prms.TryGetProperty("arguments", out var a) ? a : default, clientName, reqId, sessionId)
                                 : throw new InvalidOperationException($"不支持的方法: {method}");
                         Interlocked.Increment(ref _metrics.RequestsSucceeded);
                         await SendJsonAsync(ws, new { type = "bridge.rpc_result", bridge_req_id = reqId, result = res }, ct);
