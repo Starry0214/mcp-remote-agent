@@ -113,6 +113,8 @@ class GatewayServer:
         self.router = BridgeRouter(
             max_concurrent=cfg.max_concurrent_requests,
             default_timeout_sec=cfg.request_timeout_sec,
+            disconnect_grace_sec=cfg.disconnect_grace_sec,
+            logger=self.logger,
         )
         self.mcp_limiter = RateLimiter(cfg.rate_limit_rpm, cfg.rate_limit_burst)
         self.pair_limiter = RateLimiter(cfg.pair_rate_limit_rpm, max(3, cfg.pair_rate_limit_rpm))
@@ -719,14 +721,17 @@ __ERROR__
             ws=ws,
             protocol_version=DEFAULT_PROTOCOL_VERSION,
         )
-        await self.router.register_device(session)
+        reg_info = await self.router.register_device(session)
         self.store.record_audit(
             level="INFO",
             category="bridge",
             actor_type="device",
             actor_id=session.device_id,
             status="connected",
-            detail_summary=f"Device connected ({session.token_prefix})",
+            detail_summary=(
+                f"Device connected ({session.token_prefix}, gen={reg_info['session_gen']}, "
+                f"grace_recovered={reg_info['grace_recovered']})"
+            ),
         )
 
         # Send initial welcome frame
@@ -744,15 +749,21 @@ __ERROR__
             )
         )
 
+        close_code: Optional[int] = None
+        close_reason: str = ""
         try:
             while not ws.closed:
                 try:
                     raw = await asyncio.wait_for(ws.recv_text(), timeout=float(self.cfg.heartbeat_timeout_sec))
                 except asyncio.TimeoutError:
+                    close_code = 4002
+                    close_reason = "heartbeat_timeout"
                     self.logger.warning("Device %s heartbeat timeout", session.device_id)
                     await ws.close(4002, "Heartbeat timeout")
                     break
                 if raw is None:
+                    close_code = getattr(ws, "close_code", None)
+                    close_reason = "eof"
                     break
                 self.router.bytes_in += len(raw.encode("utf-8"))
                 try:
@@ -790,18 +801,34 @@ __ERROR__
                 elif msg_type == "bridge.rpc_result":
                     bridge_req_id = str(msg.get("bridge_req_id", ""))
                     if bridge_req_id:
-                        await self.router.handle_bridge_result(bridge_req_id, msg)
+                        await self.router.handle_bridge_result(
+                            bridge_req_id,
+                            msg,
+                            from_device_id=session.device_id,
+                        )
         except (WebSocketClosed, WebSocketProtocolError, ConnectionResetError, OSError) as exc:
-            self.logger.info("Bridge WS closed for %s: %s", session.device_id, redact_text(str(exc)))
+            close_code = getattr(exc, "code", None) or getattr(ws, "close_code", None)
+            close_reason = redact_text(str(exc))
+            self.logger.info("Bridge WS closed for %s: %s", session.device_id, close_reason)
         finally:
-            await self.router.unregister_device(session.device_id, ws)
+            unreg_info = await self.router.unregister_device(
+                session.device_id,
+                ws,
+                close_code=close_code,
+                reason=close_reason,
+            )
             self.store.record_audit(
                 level="INFO",
                 category="bridge",
                 actor_type="device",
                 actor_id=session.device_id,
                 status="disconnected",
-                detail_summary=f"Device disconnected ({session.token_prefix})",
+                detail_summary=(
+                    f"Device disconnected ({session.token_prefix}, code={close_code}, "
+                    f"dur={unreg_info['connected_duration_sec']}s, "
+                    f"inflight={unreg_info['inflight_at_disconnect']}, "
+                    f"grace={unreg_info['entered_grace']})"
+                ),
             )
 
     async def _handle_mcp_delete(self, writer: asyncio.StreamWriter, headers: Dict[str, str]) -> None:

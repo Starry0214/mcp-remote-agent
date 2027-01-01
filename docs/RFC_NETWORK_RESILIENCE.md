@@ -70,21 +70,21 @@
 
 - [x] **批次 0：方案修订与落盘**
   - [x] 编写并提交 `docs/RFC_NETWORK_RESILIENCE.md`，闭环 B1–B3。
-- [ ] **批次 1：P0 客户端稳态改造（本次施工）**
-  - [ ] C# `AgentConfig.cs`：新增 `BridgeUseProxy`（默认 `true`），兼容既有 `config.json`。
-  - [ ] C# `BridgeClient.cs`：
-    - [ ] `BridgeUseProxy == false` 时覆盖 WS `Proxy = null` 与 `PairAsync` / `ProbeTlsMetadataAsync` 的 `UseProxy = false`。
-    - [ ] 半开连接看门狗（`last_rx_at` / `last_pong_at`、`min(heartbeat_interval, 10s)` 检查周期、默认 `60s` 超时触发 `Abort()` + 取消会话，支持单测注入短超时）。
-    - [ ] `HeartbeatLoopAsync` 独立 `try/catch` + `10s` 发包超时；失败立即取消 `sessionCts`；显式吞掉自身 `hbCts` 取消抛出的 `OperationCanceledException`（不误增 `ReconnectCount`）。
-    - [ ] 移除重连关键路径的 `ProbeTlsMetadataAsync`，改为连接成功后异步触发 + `10 分钟` 节流缓存。
-  - [ ] Python `windows/agent-core-py/mcp_agent_core/bridge_client.py`：
-    - [ ] 增加 `heartbeat_timeout_sec`（默认 `60s`）、`last_rx_at` / `last_pong_at`、看门狗（`min(heartbeat_interval_sec, 10s)`）超时主动强制关闭触发重连。
-    - [ ] `_heartbeat_loop` 独立异常隔离 + `10s` 发包超时；失败立即关闭/取消当前会话；显式吞掉自身取消异常不误增 `reconnect_count`。
-  - [ ] 单元测试补齐与验证：`dotnet test` (`McpAgent.Core.Tests`) + `python` / `pytest` (`windows/tests/test_agent_core.py`)。
-- [ ] **批次 2：P1 服务端断线宽限期与代际防护（待批次 1 审阅通过后推进）**
-  - [ ] `config.py` 新增 `disconnect_grace_sec`（`MCP_GATEWAY_DISCONNECT_GRACE_SEC`）。
-  - [ ] `router.py` 实现 `DeviceSession.session_gen`、`grace` 状态机、`register_device` 分支逻辑、清理任务 `cur is old_session` 校验与 `_active_device_id` 防抢焦点。
-  - [ ] 补充 `server/tests/` 并发与竞态单元测试。
+- [x] **批次 1：P0 客户端稳态改造（已完成并收口审阅 Major 1–3）**
+  - [x] C# `AgentConfig.cs`：新增 `BridgeUseProxy`（默认 `true`），兼容既有 `config.json`。
+  - [x] C# `BridgeClient.cs`：
+    - [x] `BridgeUseProxy == false` 时覆盖 WS `Proxy = null` 与 `PairAsync` / `ProbeTlsMetadataAsync` 的 `UseProxy = false`。
+    - [x] 半开连接看门狗（独立 `last_pong_at` 与 `last_rx_at` 超时判死、单调时钟 `Environment.TickCount64`、`min(heartbeat_interval, 10s)` 检查周期、默认 `60s` 超时触发 `Abort()` + 取消会话，支持单测注入短超时）。
+    - [x] `HeartbeatLoopAsync` 独立 `try/catch` + `10s` 发包超时；失败立即取消 `sessionCts` 并保留首次 `abortReason`；显式吞掉自身 `hbCts` 取消抛出的 `OperationCanceledException`（不误增 `ReconnectCount`）。
+    - [x] 移除重连关键路径的 `ProbeTlsMetadataAsync`，改为连接成功后异步触发 + `10 分钟` 节流缓存。
+  - [x] Python `windows/agent-core-py/mcp_agent_core/bridge_client.py`：
+    - [x] 增加 `heartbeat_timeout_sec`（默认 `60s`）、独立 `last_pong_at` / `last_rx_at` 超时判死、看门狗（`min(heartbeat_interval_sec, 10s)`）超时主动强制关闭触发重连。
+    - [x] `_heartbeat_loop` 独立异常隔离 + `10s` 发包超时；失败立即关闭/取消当前会话；显式吞掉自身取消异常不误增 `reconnect_count`。
+  - [x] 单元测试补齐与验证：`dotnet test` (`McpAgent.Core.Tests` 175/175) + `python` (`windows/tests/test_agent_core.py` 8/8)。
+- [x] **批次 2：P1 服务端断线宽限期与代际防护（已完成）**
+  - [x] `config.py` 新增 `disconnect_grace_sec`（`MCP_GATEWAY_DISCONNECT_GRACE_SEC`，默认 `8.0`，范围 `0–15`，启动时读取无热加载）。
+  - [x] `router.py` / `server.py` 实现 `DeviceSession.session_gen`、`grace` 状态机、`register_device` 分支逻辑、清理任务 `cur is old_session` 校验、`_active_device_id` 防抢焦点、`forward_rpc` 绑定 `(pinned_device_id, fut)` 防漂移与可观测日志。
+  - [x] 补充 `server/tests/test_router_grace.py`（6/6）并通过 `test_gateway_e2e.py`（3/3）。
 - [ ] **批次 3：P2 补发队列、大结果降级与幂等去重（待批次 2 审阅通过后推进）**
   - [ ] C# / Python 客户端实现不绑定 `ws` 的补发队列与 `bridge_req_id` 去重表。
   - [ ] 实现 `>1 MiB` 结果超限降级错误帧 `-32000 result exceeded replay limit` 并保留 `Completed` 标记。

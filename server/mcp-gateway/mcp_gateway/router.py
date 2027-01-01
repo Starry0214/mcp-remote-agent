@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 import uuid
@@ -57,7 +58,7 @@ class DeviceSession:
     device_id: str
     device_name: str
     token_prefix: str
-    ws: WebSocketConnection
+    ws: Optional[WebSocketConnection]
     connected_at: float = field(default_factory=time.time)
     last_heartbeat_at: float = field(default_factory=time.time)
     agent_version: str = ""
@@ -66,6 +67,9 @@ class DeviceSession:
     active_jobs: int = 0
     queued_jobs: int = 0
     last_rtt_ms: Optional[float] = None
+    state: str = "online"  # "online" | "grace"
+    session_gen: int = 0
+    grace_task: Optional[asyncio.Task[None]] = None
 
 
 class GatewayError(Exception):
@@ -82,17 +86,27 @@ class BridgeRouter:
     Stores ONLY minimal in-memory routing state. Never persists commands or outputs.
     """
 
-    def __init__(self, max_concurrent: int = 16, default_timeout_sec: int = 60) -> None:
+    def __init__(
+        self,
+        max_concurrent: int = 16,
+        default_timeout_sec: int = 60,
+        disconnect_grace_sec: float = 8.0,
+        logger: Optional[logging.Logger] = None,
+    ) -> None:
         self.max_concurrent = max_concurrent
         self.default_timeout_sec = default_timeout_sec
+        self.disconnect_grace_sec = max(0.0, min(15.0, float(disconnect_grace_sec)))
+        self._logger = logger or logging.getLogger("mcp_gateway")
         self._lock = asyncio.Lock()
         self._sessions: Dict[str, DeviceSession] = {}
         self._active_device_id: Optional[str] = None
         self._inflight: Dict[str, tuple[str, asyncio.Future[Dict[str, Any]]]] = {}
+        self._gen_counter: int = 0
         self._started_at = time.time()
         self.total_requests = 0
         self.total_succeeded = 0
         self.total_failed = 0
+        self.grace_recovered_count = 0
         self.bytes_in = 0
         self.bytes_out = 0
 
@@ -104,37 +118,195 @@ class BridgeRouter:
     def inflight_count(self) -> int:
         return len(self._inflight)
 
-    async def register_device(self, session: DeviceSession) -> None:
-        old: Optional[DeviceSession] = None
-        async with self._lock:
-            old = self._sessions.get(session.device_id)
-            self._sessions[session.device_id] = session
-            self._active_device_id = session.device_id
-        if old is not None and old.ws is not session.ws:
-            await self._fail_device_inflight(old.device_id, -32001, "Device reconnected on a new session")
-            await old.ws.close(4000, "Replaced by newer connection")
+    def _is_session_online(self, session: Optional[DeviceSession]) -> bool:
+        return (
+            session is not None
+            and session.state == "online"
+            and session.ws is not None
+            and not session.ws.closed
+        )
 
-    async def unregister_device(self, device_id: str, ws: WebSocketConnection) -> None:
+    def _pick_fallback_active_device(self) -> Optional[str]:
+        for dev_id, sess in self._sessions.items():
+            if self._is_session_online(sess):
+                return dev_id
+        return None
+
+    async def register_device(self, session: DeviceSession) -> Dict[str, Any]:
+        old: Optional[DeviceSession] = None
+        grace_recovered = False
+        old_grace_task: Optional[asyncio.Task[None]] = None
+        close_old_online = False
+
+        async with self._lock:
+            self._gen_counter += 1
+            session.session_gen = self._gen_counter
+            session.state = "online"
+            session.grace_task = None
+
+            old = self._sessions.get(session.device_id)
+            if old is not None:
+                old_grace_task = old.grace_task
+                old.grace_task = None
+                if old.state == "grace":
+                    # Recover in-flight requests without sending close(4000) to dead socket.
+                    grace_recovered = True
+                    self.grace_recovered_count += 1
+                elif old.ws is not None and old.ws is not session.ws:
+                    close_old_online = True
+
+            self._sessions[session.device_id] = session
+
+            # Focus guard: do not silently steal _active_device_id from another online device.
+            current_active = self._sessions.get(self._active_device_id) if self._active_device_id else None
+            if (
+                self._active_device_id is None
+                or self._active_device_id == session.device_id
+                or not self._is_session_online(current_active)
+            ):
+                self._active_device_id = session.device_id
+
+            inflight_for_dev = sum(1 for dev_id, _ in self._inflight.values() if dev_id == session.device_id)
+
+        if old_grace_task is not None and not old_grace_task.done():
+            old_grace_task.cancel()
+
+        if close_old_online and old is not None and old.ws is not None:
+            await self._fail_device_inflight(old.device_id, -32001, "Device reconnected on a new session")
+            try:
+                await old.ws.close(4000, "Replaced by newer connection")
+            except Exception:
+                pass
+
+        self._logger.info(
+            "device_registered device_id=%s session_gen=%d grace_recovered=%s inflight=%d active_device_id=%s",
+            session.device_id,
+            session.session_gen,
+            grace_recovered,
+            inflight_for_dev,
+            self._active_device_id,
+        )
+        return {
+            "grace_recovered": grace_recovered,
+            "session_gen": session.session_gen,
+            "inflight_count": inflight_for_dev,
+        }
+
+    async def unregister_device(
+        self,
+        device_id: str,
+        ws: WebSocketConnection,
+        close_code: Optional[int] = None,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        entered_grace = False
         removed = False
+        inflight_at_disconnect = 0
+        connected_duration_sec = 0.0
+        old_session: Optional[DeviceSession] = None
+        old_grace_task: Optional[asyncio.Task[None]] = None
+
         async with self._lock:
             cur = self._sessions.get(device_id)
-            if cur is not None and cur.ws is ws:
+            if cur is None or cur.ws is not ws:
+                return {
+                    "entered_grace": False,
+                    "removed": False,
+                    "inflight_at_disconnect": 0,
+                    "connected_duration_sec": 0.0,
+                    "close_code": close_code,
+                    "reason": reason,
+                    "grace_recovered": False,
+                }
+
+            connected_duration_sec = round(max(0.0, time.time() - cur.connected_at), 3)
+            inflight_at_disconnect = sum(1 for dev_id, _ in self._inflight.values() if dev_id == device_id)
+            old_session = cur
+            old_grace_task = cur.grace_task
+            cur.grace_task = None
+
+            if inflight_at_disconnect > 0 and self.disconnect_grace_sec > 0.0:
+                cur.ws = None
+                cur.state = "grace"
+                entered_grace = True
+                if self._active_device_id == device_id:
+                    self._active_device_id = self._pick_fallback_active_device()
+                cur.grace_task = asyncio.create_task(self._grace_cleanup(device_id, cur))
+            else:
                 del self._sessions[device_id]
                 removed = True
                 if self._active_device_id == device_id:
-                    self._active_device_id = next(iter(self._sessions.keys()), None)
+                    self._active_device_id = self._pick_fallback_active_device()
+
+        if old_grace_task is not None and not old_grace_task.done():
+            old_grace_task.cancel()
+
         if removed:
+            await self._fail_device_inflight(device_id, -32001, "Device disconnected before completing request")
+
+        self._logger.info(
+            "device_unregistered device_id=%s session_gen=%d close_code=%s reason=%s "
+            "connected_duration_sec=%.3f inflight_at_disconnect=%d entered_grace=%s grace_recovered=%s",
+            device_id,
+            old_session.session_gen if old_session else 0,
+            close_code,
+            reason or "",
+            connected_duration_sec,
+            inflight_at_disconnect,
+            entered_grace,
+            False,
+        )
+        return {
+            "entered_grace": entered_grace,
+            "removed": removed,
+            "inflight_at_disconnect": inflight_at_disconnect,
+            "connected_duration_sec": connected_duration_sec,
+            "close_code": close_code,
+            "reason": reason,
+            "grace_recovered": False,
+        }
+
+    async def _grace_cleanup(self, device_id: str, old_session: DeviceSession) -> None:
+        try:
+            await asyncio.sleep(self.disconnect_grace_sec)
+        except asyncio.CancelledError:
+            return
+
+        should_fail = False
+        async with self._lock:
+            cur = self._sessions.get(device_id)
+            # B1 guard: only clean up if cur is still the exact same grace session & generation.
+            if cur is old_session and cur.session_gen == old_session.session_gen and cur.state == "grace":
+                del self._sessions[device_id]
+                if self._active_device_id == device_id:
+                    self._active_device_id = self._pick_fallback_active_device()
+                should_fail = True
+
+        if should_fail:
+            self._logger.info(
+                "device_grace_expired device_id=%s session_gen=%d grace_sec=%.2f",
+                device_id,
+                old_session.session_gen,
+                self.disconnect_grace_sec,
+            )
             await self._fail_device_inflight(device_id, -32001, "Device disconnected before completing request")
 
     async def disconnect_device(self, device_id: str, code: int = 4001, reason: str = "Device revoked") -> bool:
         session: Optional[DeviceSession] = None
+        grace_task: Optional[asyncio.Task[None]] = None
         async with self._lock:
             session = self._sessions.pop(device_id, None)
+            if session is not None:
+                grace_task = session.grace_task
+                session.grace_task = None
             if self._active_device_id == device_id:
-                self._active_device_id = next(iter(self._sessions.keys()), None)
+                self._active_device_id = self._pick_fallback_active_device()
+        if grace_task is not None and not grace_task.done():
+            grace_task.cancel()
         if session is not None:
             await self._fail_device_inflight(device_id, -32003, reason)
-            await session.ws.close(code, reason)
+            if session.ws is not None:
+                await session.ws.close(code, reason)
             return True
         return False
 
@@ -153,20 +325,26 @@ class BridgeRouter:
 
     def get_active_session(self, device_id: Optional[str] = None) -> Optional[DeviceSession]:
         if device_id:
-            return self._sessions.get(device_id)
+            sess = self._sessions.get(device_id)
+            return sess if self._is_session_online(sess) else None
         if self._active_device_id and self._active_device_id in self._sessions:
-            return self._sessions[self._active_device_id]
-        return next(iter(self._sessions.values()), None)
+            sess = self._sessions[self._active_device_id]
+            if self._is_session_online(sess):
+                return sess
+        for sess in self._sessions.values():
+            if self._is_session_online(sess):
+                return sess
+        return None
 
     def has_online_device(self) -> bool:
-        session = self.get_active_session()
-        return session is not None and not session.ws.closed
+        return self.get_active_session() is not None
 
     def status_snapshot(self) -> Dict[str, Any]:
         session = self.get_active_session()
+        online_count = sum(1 for sess in self._sessions.values() if self._is_session_online(sess))
         return {
-            "device_online": session is not None and not session.ws.closed,
-            "active_sessions": len(self._sessions),
+            "device_online": session is not None,
+            "active_sessions": online_count,
             "inflight_requests": len(self._inflight),
             "uptime_sec": self.uptime_sec,
             "active_device_paused": bool(session.paused) if session else False,
@@ -174,12 +352,26 @@ class BridgeRouter:
             "active_device_queued": session.queued_jobs if session else 0,
         }
 
-    async def handle_bridge_result(self, bridge_req_id: str, payload: Dict[str, Any]) -> bool:
+    async def handle_bridge_result(
+        self,
+        bridge_req_id: str,
+        payload: Dict[str, Any],
+        from_device_id: Optional[str] = None,
+    ) -> bool:
         async with self._lock:
-            entry = self._inflight.pop(bridge_req_id, None)
-        if entry is None:
-            return False
-        _, fut = entry
+            entry = self._inflight.get(bridge_req_id)
+            if entry is None:
+                return False
+            pinned_device_id, fut = entry
+            if from_device_id is not None and pinned_device_id != from_device_id:
+                self._logger.warning(
+                    "bridge_result_device_mismatch req_id=%s pinned=%s got=%s",
+                    bridge_req_id,
+                    pinned_device_id,
+                    from_device_id,
+                )
+                return False
+            self._inflight.pop(bridge_req_id, None)
         if not fut.done():
             fut.set_result(payload)
         return True
@@ -196,13 +388,15 @@ class BridgeRouter:
         session_id: str = "",
     ) -> Dict[str, Any]:
         session = self.get_active_session(device_id)
-        if session is None or session.ws.closed:
+        if session is None or session.ws is None or session.ws.closed:
             self.total_failed += 1
             raise GatewayError(-32002, "PC agent is offline (no active bridge WebSocket connection)", http_status=503)
         if session.paused and method == "tools/call":
             self.total_failed += 1
             raise GatewayError(-32005, "PC agent is currently paused by the user", http_status=503)
 
+        pinned_device_id = session.device_id
+        ws = session.ws
         async with self._lock:
             if len(self._inflight) >= self.max_concurrent:
                 self.total_failed += 1
@@ -210,7 +404,7 @@ class BridgeRouter:
             bridge_req_id = f"br_{uuid.uuid4().hex}"
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
-            self._inflight[bridge_req_id] = (session.device_id, fut)
+            self._inflight[bridge_req_id] = (pinned_device_id, fut)
             self.total_requests += 1
 
         envelope = {
@@ -230,7 +424,7 @@ class BridgeRouter:
         self.bytes_out += len(raw.encode("utf-8"))
 
         try:
-            await session.ws.send_text(raw)
+            await ws.send_text(raw)
         except Exception as exc:
             async with self._lock:
                 self._inflight.pop(bridge_req_id, None)

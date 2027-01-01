@@ -16,6 +16,13 @@ def _env_int(name: str, default: int) -> int:
     return int(raw.strip())
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return float(raw.strip())
+
+
 def _env_str(name: str, default: str) -> str:
     raw = os.environ.get(name)
     if raw is None or raw.strip() == "":
@@ -38,6 +45,9 @@ class GatewayConfig:
     client_token_ttl_days: int = 90
     heartbeat_interval_sec: int = 20
     heartbeat_timeout_sec: int = 60
+    # Loaded at process startup only (no hot reload). To roll back, set
+    # MCP_GATEWAY_DISCONNECT_GRACE_SEC=0 and restart mcp-gateway.
+    disconnect_grace_sec: float = 8.0
     request_timeout_sec: int = 60
     max_request_bytes: int = 2 * 1024 * 1024
     max_ws_frame_bytes: int = 4 * 1024 * 1024
@@ -59,6 +69,7 @@ class GatewayConfig:
             self.db_path = str(Path(self.data_dir) / "gateway.db")
         if not self.secret_key_path:
             self.secret_key_path = str(Path(self.data_dir) / "hmac.key")
+        self.disconnect_grace_sec = max(0.0, min(15.0, float(self.disconnect_grace_sec)))
 
     @property
     def public_mcp_url(self) -> str:
@@ -97,6 +108,7 @@ def load_config(config_path: str | None = None) -> GatewayConfig:
         client_token_ttl_days=_env_int("MCP_GATEWAY_CLIENT_TOKEN_TTL_DAYS", int(data.get("client_token_ttl_days", 90))),
         heartbeat_interval_sec=_env_int("MCP_GATEWAY_HEARTBEAT_INTERVAL_SEC", int(data.get("heartbeat_interval_sec", 20))),
         heartbeat_timeout_sec=_env_int("MCP_GATEWAY_HEARTBEAT_TIMEOUT_SEC", int(data.get("heartbeat_timeout_sec", 60))),
+        disconnect_grace_sec=_env_float("MCP_GATEWAY_DISCONNECT_GRACE_SEC", float(data.get("disconnect_grace_sec", 8.0))),
         request_timeout_sec=_env_int("MCP_GATEWAY_REQUEST_TIMEOUT_SEC", int(data.get("request_timeout_sec", 60))),
         max_request_bytes=_env_int("MCP_GATEWAY_MAX_REQUEST_BYTES", int(data.get("max_request_bytes", 2 * 1024 * 1024))),
         max_ws_frame_bytes=_env_int("MCP_GATEWAY_MAX_WS_FRAME_BYTES", int(data.get("max_ws_frame_bytes", 4 * 1024 * 1024))),
