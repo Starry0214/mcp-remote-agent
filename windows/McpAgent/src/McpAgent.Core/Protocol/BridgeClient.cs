@@ -193,6 +193,19 @@ public sealed class BridgeClient
             }
             node = prev;
         }
+        // First pass: prefer evicting completed entries to protect InProgress requests.
+        var scan = _idempotencyLru.Last;
+        while (_idempotencyLru.Count > _idempotencyCapacity && scan is not null)
+        {
+            var prev = scan.Previous;
+            if (scan.Value.IsCompleted)
+            {
+                _idempotencyLru.Remove(scan);
+                _idempotencyMap.Remove(scan.Value.Key);
+            }
+            scan = prev;
+        }
+        // Fallback: if all entries are InProgress at hard capacity, evict oldest to bound memory.
         while (_idempotencyLru.Count > _idempotencyCapacity)
         {
             var last = _idempotencyLru.Last;
@@ -311,7 +324,7 @@ public sealed class BridgeClient
                 PayloadJson = safeJson,
                 ExpiresMonoMs = nowMs + _replayTtlMs
             });
-            if (_replayQueue.Count > DefaultIdempotencyCapacity)
+            if (_replayQueue.Count > _idempotencyCapacity)
                 _replayQueue.RemoveAt(0);
         }
     }

@@ -399,6 +399,74 @@ class AgentCoreTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_idempotency_cancellation_lru_inprogress_protection_and_replay_cap(self) -> None:
+        async def _run() -> None:
+            client = AgentBridgeClient(
+                ws_url="ws://127.0.0.1:1/agent-mcp/bridge/ws",
+                device_token="tok",
+                executor=self.exec,
+                idempotency_capacity=2,
+                idempotency_ttl_sec=120.0,
+                replay_ttl_sec=60.0,
+            )
+
+            # 1. CancelledError cleans cache entry and unblocks subsequent retry.
+            started = asyncio.Event()
+            never: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+            async def _hang() -> str:
+                started.set()
+                return await never
+
+            t_cancel = asyncio.create_task(client.execute_with_idempotency("c-1", "k-cancel", _hang))
+            await started.wait()
+            t_waiter = asyncio.create_task(client.execute_with_idempotency("c-2", "k-cancel", _hang))
+            await asyncio.sleep(0.02)
+            t_cancel.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_cancel
+            with self.assertRaises(asyncio.CancelledError):
+                await t_waiter
+            self.assertNotIn("k-cancel", client._idempotency_cache)
+
+            # Retry after cancellation executes cleanly instead of hanging.
+            retry_res = await client.execute_with_idempotency(
+                "c-3",
+                "k-cancel",
+                lambda: asyncio.sleep(0, result='{"type":"bridge.rpc_result","bridge_req_id":"c-3","result":"ok"}'),
+            )
+            self.assertIn('"ok"', retry_res)
+
+            # 2. LRU eviction protects InProgress entries and evicts Completed first.
+            gate: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+            inprog = asyncio.create_task(client.execute_with_idempotency("ip-1", "k-ip", lambda: gate))
+            await client.execute_with_idempotency(
+                "d-1", "k-d1", lambda: asyncio.sleep(0, result='{"type":"bridge.rpc_result","bridge_req_id":"d-1","result":1}')
+            )
+            await client.execute_with_idempotency(
+                "d-2", "k-d2", lambda: asyncio.sleep(0, result='{"type":"bridge.rpc_result","bridge_req_id":"d-2","result":2}')
+            )
+            self.assertIn("k-ip", client._idempotency_cache)
+            re_exec = 0
+
+            async def _should_not_run() -> str:
+                nonlocal re_exec
+                re_exec += 1
+                return "{}"
+
+            dup = asyncio.create_task(client.execute_with_idempotency("ip-dup", "k-ip", _should_not_run))
+            gate.set_result('{"type":"bridge.rpc_result","bridge_req_id":"ip-1","result":99}')
+            await asyncio.gather(inprog, dup)
+            self.assertEqual(re_exec, 0)
+
+            # 3. Replay queue respects instance idempotency_capacity (2).
+            client.enqueue_replay_result("q1", '{"type":"bridge.rpc_result","bridge_req_id":"q1","result":1}')
+            client.enqueue_replay_result("q2", '{"type":"bridge.rpc_result","bridge_req_id":"q2","result":2}')
+            client.enqueue_replay_result("q3", '{"type":"bridge.rpc_result","bridge_req_id":"q3","result":3}')
+            self.assertEqual(client.replay_queue_size, 2)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

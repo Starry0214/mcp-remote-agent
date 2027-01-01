@@ -381,4 +381,40 @@ public sealed class BridgeClientResilienceTests : IDisposable
         Assert.Contains("req-live", sent[0]);
         Assert.Equal(0, client.ReplayQueueCount);
     }
+
+    [Fact]
+    public async Task LruEviction_ProtectsInProgress_AndReplayQueueUsesInstanceCapacity()
+    {
+        var client = new BridgeClient(_config, _credStore, _executor, _metrics, idempotencyCapacity: 2);
+        var gate = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Start 1st request (stays InProgress, oldest in LRU).
+        var inflightTask = client.ExecuteWithIdempotencyAsync("inprog-1", "k-inprog", () => gate.Task);
+        // Add 2nd request (Completed, newer in LRU).
+        await client.ExecuteWithIdempotencyAsync("done-1", "k-done", () =>
+            Task.FromResult("{\"type\":\"bridge.rpc_result\",\"bridge_req_id\":\"done-1\",\"result\":1}"));
+        // Add 3rd request (Completed) -> must evict Completed 'k-done', NOT InProgress 'k-inprog'.
+        await client.ExecuteWithIdempotencyAsync("done-2", "k-done-2", () =>
+            Task.FromResult("{\"type\":\"bridge.rpc_result\",\"bridge_req_id\":\"done-2\",\"result\":2}"));
+
+        // Duplicate of k-inprog must still coalesce into the existing InProgress task.
+        int reExec = 0;
+        var coalesced = client.ExecuteWithIdempotencyAsync("inprog-dup", "k-inprog", () =>
+        {
+            Interlocked.Increment(ref reExec);
+            return Task.FromResult("{}");
+        });
+        gate.SetResult("{\"type\":\"bridge.rpc_result\",\"bridge_req_id\":\"inprog-1\",\"result\":99}");
+        var r1 = await inflightTask;
+        var r2 = await coalesced;
+        Assert.Equal(0, reExec);
+        Assert.Contains("99", r1);
+        Assert.Contains("inprog-dup", r2);
+
+        // Replay queue respects custom instance capacity (2).
+        client.EnqueueReplayResult("r1", "{\"type\":\"bridge.rpc_result\",\"bridge_req_id\":\"r1\",\"result\":1}");
+        client.EnqueueReplayResult("r2", "{\"type\":\"bridge.rpc_result\",\"bridge_req_id\":\"r2\",\"result\":2}");
+        client.EnqueueReplayResult("r3", "{\"type\":\"bridge.rpc_result\",\"bridge_req_id\":\"r3\",\"result\":3}");
+        Assert.Equal(2, client.ReplayQueueCount);
+    }
 }

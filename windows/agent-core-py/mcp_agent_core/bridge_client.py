@@ -214,6 +214,14 @@ class AgentBridgeClient:
         expired = [k for k, v in self._idempotency_cache.items() if v.completed and now >= v.expires_at]
         for k in expired:
             self._idempotency_cache.pop(k, None)
+        # First pass: prefer evicting completed entries to protect InProgress requests.
+        if len(self._idempotency_cache) > self.idempotency_capacity:
+            completed_keys = [k for k, v in self._idempotency_cache.items() if v.completed]
+            for k in completed_keys:
+                if len(self._idempotency_cache) <= self.idempotency_capacity:
+                    break
+                self._idempotency_cache.pop(k, None)
+        # Fallback: if all entries are InProgress at hard capacity, evict oldest to bound memory.
         while len(self._idempotency_cache) > self.idempotency_capacity:
             self._idempotency_cache.popitem(last=False)
 
@@ -252,6 +260,12 @@ class AgentBridgeClient:
 
         try:
             produced_json = await coro_factory()
+        except asyncio.CancelledError as exc:
+            if self._idempotency_cache.get(key) is entry:
+                self._idempotency_cache.pop(key, None)
+            if not entry.future.done():
+                entry.future.set_exception(exc)
+            raise
         except Exception as exc:
             produced_json = json.dumps(
                 {
@@ -293,7 +307,7 @@ class AgentBridgeClient:
                 expires_at=cur + self.replay_ttl_sec,
             )
         )
-        if len(self._replay_queue) > DEFAULT_IDEMPOTENCY_CAPACITY:
+        if len(self._replay_queue) > self.idempotency_capacity:
             self._replay_queue.pop(0)
 
     async def flush_replay_queue(
