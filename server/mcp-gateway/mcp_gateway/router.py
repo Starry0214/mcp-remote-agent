@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 from .ws_codec import WebSocketConnection
+
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
 
 @dataclass
@@ -190,6 +193,7 @@ class BridgeRouter:
         client_scope: str,
         timeout_sec: Optional[int] = None,
         device_id: Optional[str] = None,
+        session_id: str = "",
     ) -> Dict[str, Any]:
         session = self.get_active_session(device_id)
         if session is None or session.ws.closed:
@@ -218,6 +222,7 @@ class BridgeRouter:
                 "client_id": client_id,
                 "name": client_name,
                 "scope": client_scope,
+                **({"session_id": session_id} if (session_id and _SESSION_ID_RE.fullmatch(session_id)) else {}),
             },
             "sent_at_ms": int(time.time() * 1000),
         }

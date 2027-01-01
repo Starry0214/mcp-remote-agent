@@ -816,9 +816,11 @@ __ERROR__
                 extra_headers={"WWW-Authenticate": self._oauth_unauthorized_header(bool(token), base)},
             )
             return
-        sid = headers.get("mcp-session-id", "")
+        sid = headers.get("mcp-session-id", "").strip()
         if sid:
-            self._mcp_sessions.pop(sid, None)
+            rec = self._mcp_sessions.get(sid)
+            if rec is not None and rec.get("client_id") == principal.principal_id:
+                self._mcp_sessions.pop(sid, None)
         await self._send_http(writer, 204, b"")
 
     async def _handle_mcp_post(
@@ -874,7 +876,13 @@ __ERROR__
             return
 
         accept_sse = "text/event-stream" in headers.get("accept", "").lower() and "application/json" not in headers.get("accept", "").lower()
-        session_id = headers.get("mcp-session-id", "").strip()
+        raw_session_id = headers.get("mcp-session-id", "").strip()
+        session_id = ""
+        if raw_session_id:
+            rec = self._mcp_sessions.get(raw_session_id)
+            if rec is not None and rec.get("client_id") == principal.principal_id:
+                rec["last_seen_at"] = time.time()
+                session_id = raw_session_id
         extra_headers: Dict[str, str] = {}
 
         if isinstance(payload, list):
@@ -945,10 +953,28 @@ __ERROR__
                 req_proto = str(params.get("protocolVersion", ""))
             chosen_proto = req_proto if req_proto in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
             new_sid = f"mcp_{uuid.uuid4().hex}"
+            now_ts = time.time()
+            # Prune expired (>24h idle) or excess (>4096) sessions
+            if len(self._mcp_sessions) >= 1024:
+                cutoff = now_ts - 86400.0
+                expired = [
+                    k for k, v in self._mcp_sessions.items()
+                    if float(v.get("last_seen_at", v.get("created_at", 0.0))) < cutoff
+                ]
+                for k in expired:
+                    self._mcp_sessions.pop(k, None)
+                if len(self._mcp_sessions) >= 4096:
+                    oldest = sorted(
+                        self._mcp_sessions.items(),
+                        key=lambda kv: float(kv[1].get("last_seen_at", kv[1].get("created_at", 0.0))),
+                    )
+                    for k, _ in oldest[: len(self._mcp_sessions) - 3072]:
+                        self._mcp_sessions.pop(k, None)
             self._mcp_sessions[new_sid] = {
                 "client_id": principal.principal_id,
                 "protocol_version": chosen_proto,
-                "created_at": time.time(),
+                "created_at": now_ts,
+                "last_seen_at": now_ts,
             }
             self.store.record_audit(
                 level="INFO",
@@ -1000,6 +1026,7 @@ __ERROR__
                 client_name=principal.name,
                 client_scope=principal.scope,
                 timeout_sec=self.cfg.request_timeout_sec,
+                session_id=session_id,
             )
             dur = int((time.monotonic() - start) * 1000)
             if "error" in reply and reply["error"] is not None:

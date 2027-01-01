@@ -225,14 +225,30 @@ class GatewayE2ETests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("event: message", text)
             self.assertIn("data: ", text)
 
-            # tools/list -> 8 tools
+            # tools/list -> 15 tools (core + filebox + skills/job_wait/list_jobs)
             status, _, data = await self._mcp_call(token, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
             self.assertEqual(status, 200)
             tools = json.loads(data.decode())["result"]["tools"]
             names = {t["name"] for t in tools}
             self.assertEqual(
                 names,
-                {"run_command", "job_status", "job_output", "job_cancel", "list_dir", "read_file", "write_file", "apply_patch"},
+                {
+                    "run_command",
+                    "job_status",
+                    "job_output",
+                    "job_cancel",
+                    "job_wait",
+                    "list_jobs",
+                    "list_dir",
+                    "read_file",
+                    "write_file",
+                    "apply_patch",
+                    "filebox_upload",
+                    "filebox_download",
+                    "list_skills",
+                    "read_skill",
+                    "import_skill",
+                },
             )
 
             # write_file -> read_file -> apply_patch -> run_command
@@ -300,12 +316,21 @@ class GatewayE2ETests(unittest.IsolatedAsyncioTestCase):
                 },
             )
             job_id = json.loads(raw.decode())["result"]["structuredContent"]["job_id"]
-            await asyncio.sleep(0.2)
-            _, _, raw = await self._mcp_call(
-                token,
-                {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "job_output", "arguments": {"job_id": job_id, "cursor": "0:0"}}},
-            )
-            self.assertIn("start", json.loads(raw.decode())["result"]["structuredContent"]["stdout"])
+            bg_stdout = ""
+            bg_cursor = "0:0"
+            deadline = asyncio.get_running_loop().time() + 3.0
+            while asyncio.get_running_loop().time() < deadline:
+                _, _, raw = await self._mcp_call(
+                    token,
+                    {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "job_output", "arguments": {"job_id": job_id, "cursor": bg_cursor}}},
+                )
+                chunk = json.loads(raw.decode())["result"]["structuredContent"]
+                bg_stdout += chunk["stdout"]
+                bg_cursor = chunk["next_cursor"]
+                if "start" in bg_stdout:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertIn("start", bg_stdout)
 
             _, _, raw = await self._mcp_call(
                 token,
