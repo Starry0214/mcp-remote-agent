@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "windows" / "agent-core-py"))
 import asyncio
 from mcp_agent_core.bridge_client import (
     AgentBridgeClient,
+    await_background_task_quietly,
     compute_backoff_seconds,
     compute_watchdog_interval,
 )
@@ -270,6 +271,58 @@ class AgentCoreTests(unittest.TestCase):
             self.assertTrue(stop_fail.is_set())
             self.assertEqual(ws_fail.close_calls, 1)
             self.assertTrue(reasons and "broken pipe" in reasons[0])
+
+        asyncio.run(_run())
+
+    def test_pong_timeout_independent_of_rx_and_send_timeout_and_fatal_propagation(self) -> None:
+        class _HangWs:
+            def __init__(self) -> None:
+                self.closed = False
+                self.close_calls = 0
+
+            async def send_text(self, text: str) -> None:
+                await asyncio.sleep(5.0)
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                self.closed = True
+                self.close_calls += 1
+
+        async def _run() -> None:
+            client = AgentBridgeClient(
+                ws_url="ws://127.0.0.1:1/agent-mcp/bridge/ws",
+                device_token="tok",
+                executor=self.exec,
+                heartbeat_interval_sec=0.05,
+                heartbeat_timeout_sec=0.2,
+                send_timeout_sec=0.08,
+            )
+            # 1. Independent pong timeout even when business rx frames arrive.
+            client.mark_activity(is_pong=True, now=100.0)
+            client.mark_activity(is_pong=False, now=100.25)
+            reason = client.get_heartbeat_timeout_reason(now=100.26)
+            self.assertIsNotNone(reason)
+            self.assertIn("pong timeout", str(reason))
+
+            # 2. Hung send triggers send_timeout_sec abort and closes ws.
+            ws_hang = _HangWs()
+            stop_hang = asyncio.Event()
+            reasons: list[str] = []
+            await client._heartbeat_loop(
+                ws_hang,  # type: ignore[arg-type]
+                stop_hang,
+                lambda r: (reasons.append(r), stop_hang.set()),
+            )
+            self.assertTrue(stop_hang.is_set())
+            self.assertEqual(ws_hang.close_calls, 1)
+            self.assertTrue(reasons and "send timeout" in reasons[0])
+
+            # 3. await_background_task_quietly must NOT swallow fatal exceptions.
+            async def _boom() -> None:
+                raise RuntimeError("fatal bg error")
+
+            bg = asyncio.create_task(_boom())
+            with self.assertRaisesRegex(RuntimeError, "fatal bg error"):
+                await await_background_task_quietly(bg)
 
         asyncio.run(_run())
 

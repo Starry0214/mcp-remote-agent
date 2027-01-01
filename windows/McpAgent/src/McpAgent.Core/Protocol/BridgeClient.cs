@@ -29,8 +29,8 @@ public sealed class BridgeClient
     private CancellationTokenSource? _cts;
     private ClientWebSocket? _ws;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
-    private long _lastRxTicks;
-    private long _lastPongTicks;
+    private long _lastRxMonoMs;
+    private long _lastPongMonoMs;
     private long _lastTlsProbeUnixMs;
     private int _tlsProbeInFlight;
 
@@ -79,20 +79,32 @@ public sealed class BridgeClient
         return heartbeatInterval < maxInterval ? heartbeatInterval : maxInterval;
     }
 
-    internal void MarkActivity(DateTimeOffset now, bool isPong = false)
+    internal static long NowMonotonicMs() => Environment.TickCount64;
+
+    internal void MarkActivity(bool isPong = false, long? nowMonoMs = null)
     {
-        var ticks = now.UtcTicks;
-        Interlocked.Exchange(ref _lastRxTicks, ticks);
+        var ms = nowMonoMs ?? NowMonotonicMs();
+        Interlocked.Exchange(ref _lastRxMonoMs, ms);
         if (isPong)
-            Interlocked.Exchange(ref _lastPongTicks, ticks);
+            Interlocked.Exchange(ref _lastPongMonoMs, ms);
     }
 
-    internal bool IsHeartbeatTimedOut(DateTimeOffset now)
+    internal bool IsHeartbeatTimedOut(long? nowMonoMs = null)
     {
-        var lastActiveTicks = Math.Max(Interlocked.Read(ref _lastRxTicks), Interlocked.Read(ref _lastPongTicks));
-        if (lastActiveTicks <= 0)
-            return false;
-        return now - new DateTimeOffset(lastActiveTicks, TimeSpan.Zero) > _heartbeatTimeout;
+        return GetHeartbeatTimeoutReason(nowMonoMs ?? NowMonotonicMs()) is not null;
+    }
+
+    internal string? GetHeartbeatTimeoutReason(long nowMonoMs)
+    {
+        var timeoutMs = _heartbeatTimeout.TotalMilliseconds;
+        var lastPong = Interlocked.Read(ref _lastPongMonoMs);
+        var lastRx = Interlocked.Read(ref _lastRxMonoMs);
+
+        if (lastPong > 0 && (nowMonoMs - lastPong) > timeoutMs)
+            return $"心跳 pong 超时 ({(nowMonoMs - lastPong) / 1000.0:F1}s > {_heartbeatTimeout.TotalSeconds:F1}s)，主动断开重连";
+        if (lastRx > 0 && (nowMonoMs - lastRx) > timeoutMs)
+            return $"连接收帧超时 ({(nowMonoMs - lastRx) / 1000.0:F1}s > {_heartbeatTimeout.TotalSeconds:F1}s)，主动断开重连";
+        return null;
     }
 
     internal bool TryBeginTlsProbe(DateTimeOffset now)
@@ -208,6 +220,7 @@ public sealed class BridgeClient
                 continue;
             }
 
+            string? abortReason = null;
             try
             {
                 _metrics.ConnectionState = "连接中";
@@ -221,13 +234,25 @@ public sealed class BridgeClient
                 attempt = 0;
                 _metrics.LastError = "";
                 _metrics.ConnectionState = _executor.Paused ? "已暂停" : "已连接";
-                MarkActivity(DateTimeOffset.UtcNow, isPong: true);
+                MarkActivity(isPong: true);
 
                 // Trigger TLS metadata probe asynchronously off the reconnect critical path (throttled to 10m).
                 _ = Task.Run(() => ProbeTlsMetadataAsync(ct), CancellationToken.None);
 
                 using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 using var hbCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
+                int abortedFlag = 0;
+
+                void AbortSession(string reason)
+                {
+                    var sanitized = SecurityRedactor.Redact(reason);
+                    Interlocked.CompareExchange(ref abortReason, sanitized, null);
+                    if (Interlocked.Exchange(ref abortedFlag, 1) == 0)
+                    {
+                        try { sessionCts.Cancel(); } catch { }
+                        try { ws.Abort(); } catch { }
+                    }
+                }
 
                 await SendJsonAsync(ws, new
                 {
@@ -237,8 +262,8 @@ public sealed class BridgeClient
                     paused = _executor.Paused
                 }, sessionCts.Token);
 
-                var hbTask = HeartbeatLoopAsync(ws, hbCts.Token, sessionCts);
-                var wdTask = WatchdogLoopAsync(ws, hbCts.Token, sessionCts);
+                var hbTask = HeartbeatLoopAsync(ws, hbCts.Token, AbortSession);
+                var wdTask = WatchdogLoopAsync(ws, hbCts.Token, AbortSession);
                 try
                 {
                     await ReceiveLoopAsync(ws, sessionCts.Token);
@@ -257,7 +282,7 @@ public sealed class BridgeClient
             catch (Exception ex)
             {
                 _metrics.ReconnectCount++;
-                _metrics.LastError = SecurityRedactor.Redact(ex.Message);
+                _metrics.LastError = abortReason ?? SecurityRedactor.Redact(ex.Message);
                 _metrics.ConnectionState = "重连中";
                 double baseDelay = Math.Min(60.0, Math.Pow(2, attempt));
                 double jitter = baseDelay * 0.25 * (rng.NextDouble() * 2 - 1);
@@ -273,6 +298,42 @@ public sealed class BridgeClient
         }
     }
 
+    internal async Task<bool> RunSingleReconnectAttemptForTestAsync(
+        Func<CancellationToken, Action<string>, Task> sessionBodyAsync,
+        CancellationToken outerCt)
+    {
+        string? abortReason = null;
+        int abortedFlag = 0;
+        using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+
+        void AbortSession(string reason)
+        {
+            var sanitized = SecurityRedactor.Redact(reason);
+            Interlocked.CompareExchange(ref abortReason, sanitized, null);
+            if (Interlocked.Exchange(ref abortedFlag, 1) == 0)
+            {
+                try { sessionCts.Cancel(); } catch { }
+            }
+        }
+
+        try
+        {
+            await sessionBodyAsync(sessionCts.Token, AbortSession);
+            return false;
+        }
+        catch (OperationCanceledException) when (outerCt.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _metrics.ReconnectCount++;
+            _metrics.LastError = abortReason ?? SecurityRedactor.Redact(ex.Message);
+            _metrics.ConnectionState = "重连中";
+            return true;
+        }
+    }
+
     internal static async Task AwaitBackgroundLoopQuietlyAsync(Task task, CancellationToken hbCt)
     {
         try
@@ -285,7 +346,7 @@ public sealed class BridgeClient
         }
     }
 
-    internal async Task HeartbeatLoopAsync(ClientWebSocket ws, CancellationToken hbCt, CancellationTokenSource sessionCts)
+    internal async Task HeartbeatLoopAsync(ClientWebSocket ws, CancellationToken hbCt, Action<string> abortSession)
     {
         var interval = TimeSpan.FromSeconds(Math.Max(1, _config.HeartbeatIntervalSeconds));
         await HeartbeatLoopCoreAsync(interval, () => ws.State == WebSocketState.Open, async sendCt =>
@@ -298,18 +359,14 @@ public sealed class BridgeClient
                 active_jobs = _executor.Jobs.ActiveCount,
                 queued_jobs = _executor.Jobs.QueuedCount
             }, sendCt);
-        }, () =>
-        {
-            try { sessionCts.Cancel(); } catch { }
-            try { ws.Abort(); } catch { }
-        }, hbCt);
+        }, abortSession, hbCt);
     }
 
     internal async Task HeartbeatLoopCoreAsync(
         TimeSpan interval,
         Func<bool> isOpen,
         Func<CancellationToken, Task> sendHeartbeatAsync,
-        Action abortSession,
+        Action<string> abortSession,
         CancellationToken hbCt)
     {
         while (!hbCt.IsCancellationRequested && isOpen())
@@ -326,9 +383,9 @@ public sealed class BridgeClient
             if (hbCt.IsCancellationRequested || !isOpen())
                 break;
 
+            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(hbCt);
             try
             {
-                using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(hbCt);
                 sendCts.CancelAfter(_sendTimeout);
                 await sendHeartbeatAsync(sendCts.Token);
             }
@@ -336,29 +393,33 @@ public sealed class BridgeClient
             {
                 break;
             }
+            catch (OperationCanceledException) when (sendCts.IsCancellationRequested)
+            {
+                var reason = $"心跳发包超时 (>{_sendTimeout.TotalSeconds:F1}s)";
+                _metrics.LastError = reason;
+                abortSession(reason);
+                break;
+            }
             catch (Exception ex)
             {
-                _metrics.LastError = SecurityRedactor.Redact(ex.Message);
-                abortSession();
+                var reason = SecurityRedactor.Redact(ex.Message);
+                _metrics.LastError = reason;
+                abortSession(reason);
                 break;
             }
         }
     }
 
-    internal async Task WatchdogLoopAsync(ClientWebSocket ws, CancellationToken hbCt, CancellationTokenSource sessionCts)
+    internal async Task WatchdogLoopAsync(ClientWebSocket ws, CancellationToken hbCt, Action<string> abortSession)
     {
         var interval = ComputeWatchdogInterval(TimeSpan.FromSeconds(Math.Max(1, _config.HeartbeatIntervalSeconds)));
-        await WatchdogLoopCoreAsync(interval, () => ws.State == WebSocketState.Open, () =>
-        {
-            try { sessionCts.Cancel(); } catch { }
-            try { ws.Abort(); } catch { }
-        }, hbCt);
+        await WatchdogLoopCoreAsync(interval, () => ws.State == WebSocketState.Open, abortSession, hbCt);
     }
 
     internal async Task WatchdogLoopCoreAsync(
         TimeSpan checkInterval,
         Func<bool> isOpen,
-        Action abortSession,
+        Action<string> abortSession,
         CancellationToken hbCt)
     {
         while (!hbCt.IsCancellationRequested && isOpen())
@@ -375,10 +436,11 @@ public sealed class BridgeClient
             if (hbCt.IsCancellationRequested || !isOpen())
                 break;
 
-            if (IsHeartbeatTimedOut(DateTimeOffset.UtcNow))
+            var reason = GetHeartbeatTimeoutReason(NowMonotonicMs());
+            if (reason is not null)
             {
-                _metrics.LastError = $"心跳超时 (>{_heartbeatTimeout.TotalSeconds:F1}s)，主动断开重连";
-                abortSession();
+                _metrics.LastError = reason;
+                abortSession(reason);
                 break;
             }
         }
@@ -398,7 +460,7 @@ public sealed class BridgeClient
                 ms.Write(buffer, 0, result.Count);
             } while (!result.EndOfMessage);
 
-            MarkActivity(DateTimeOffset.UtcNow, isPong: false);
+            MarkActivity(isPong: false);
             var rawBytes = ms.ToArray();
             _metrics.AddAppRx(rawBytes.Length);
             var text = Encoding.UTF8.GetString(rawBytes);
@@ -412,7 +474,7 @@ public sealed class BridgeClient
             {
                 var now = DateTimeOffset.UtcNow;
                 _metrics.LastHeartbeat = now;
-                MarkActivity(now, isPong: true);
+                MarkActivity(isPong: true);
                 if (root.TryGetProperty("client_ts_ms", out var ts))
                     _metrics.LastRttMs = now.ToUnixTimeMilliseconds() - ts.GetInt64();
             }

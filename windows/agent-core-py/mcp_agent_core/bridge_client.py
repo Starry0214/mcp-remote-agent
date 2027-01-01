@@ -49,6 +49,14 @@ def compute_watchdog_interval(heartbeat_interval_sec: float) -> float:
     return max(0.02, min(float(heartbeat_interval_sec), 10.0))
 
 
+async def await_background_task_quietly(task: asyncio.Task[Any]) -> None:
+    """Await a cancelled background task, suppressing only CancelledError."""
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
 class RuntimeMetrics:
     def __init__(self) -> None:
         self.started_at = time.time()
@@ -116,12 +124,16 @@ class AgentBridgeClient:
         if is_pong:
             self.last_pong_at = ts
 
-    def is_heartbeat_timed_out(self, *, now: Optional[float] = None) -> bool:
-        last_active = max(self.last_rx_at, self.last_pong_at)
-        if last_active <= 0.0:
-            return False
+    def get_heartbeat_timeout_reason(self, *, now: Optional[float] = None) -> Optional[str]:
         cur = time.monotonic() if now is None else now
-        return (cur - last_active) > self.heartbeat_timeout_sec
+        if self.last_pong_at > 0.0 and (cur - self.last_pong_at) > self.heartbeat_timeout_sec:
+            return f"heartbeat pong timeout ({cur - self.last_pong_at:.1f}s > {self.heartbeat_timeout_sec:.1f}s)"
+        if self.last_rx_at > 0.0 and (cur - self.last_rx_at) > self.heartbeat_timeout_sec:
+            return f"heartbeat rx timeout ({cur - self.last_rx_at:.1f}s > {self.heartbeat_timeout_sec:.1f}s)"
+        return None
+
+    def is_heartbeat_timed_out(self, *, now: Optional[float] = None) -> bool:
+        return self.get_heartbeat_timeout_reason(now=now) is not None
 
     async def _connect_once(self) -> WebSocketConnection:
         parsed = urlsplit(self.ws_url)
@@ -193,7 +205,7 @@ class AgentBridgeClient:
         def on_abort(reason: str) -> None:
             if not abort_reason:
                 abort_reason.append(reason)
-            self.metrics.last_error = reason
+                self.metrics.last_error = reason
             session_stop.set()
 
         hb_task = asyncio.create_task(self._heartbeat_loop(ws, session_stop, on_abort))
@@ -220,10 +232,7 @@ class AgentBridgeClient:
             session_stop.set()
             for task in (hb_task, wd_task):
                 task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+                await await_background_task_quietly(task)
             await ws.close(1000, "session ended")
             self._ws = None
             if not self._stop_event.is_set():
@@ -275,6 +284,14 @@ class AgentBridgeClient:
                 )
             except asyncio.CancelledError:
                 break
+            except asyncio.TimeoutError:
+                reason = f"heartbeat send timeout (>{self.send_timeout_sec:.1f}s)"
+                if on_abort is not None:
+                    on_abort(reason)
+                else:
+                    self.metrics.last_error = reason
+                await self._force_close_ws(ws)
+                break
             except Exception as exc:
                 reason = f"heartbeat send failed: {exc}"
                 if on_abort is not None:
@@ -303,8 +320,8 @@ class AgentBridgeClient:
             if self._stop_event.is_set() or session_stop.is_set() or ws.closed:
                 break
 
-            if self.is_heartbeat_timed_out():
-                reason = f"heartbeat timeout (>{self.heartbeat_timeout_sec:.1f}s)"
+            reason = self.get_heartbeat_timeout_reason()
+            if reason is not None:
                 on_abort(reason)
                 await self._force_close_ws(ws)
                 break
