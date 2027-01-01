@@ -85,9 +85,9 @@
   - [x] `config.py` 新增 `disconnect_grace_sec`（`MCP_GATEWAY_DISCONNECT_GRACE_SEC`，默认 `8.0`，范围 `0–15`，启动时读取无热加载）。
   - [x] `router.py` / `server.py` 实现 `DeviceSession.session_gen`、`grace` 状态机、`register_device` 分支逻辑、清理任务 `cur is old_session` 校验、`_active_device_id` 防抢焦点、`forward_rpc` 绑定 `(pinned_device_id, fut)` 防漂移与可观测日志。
   - [x] 补充 `server/tests/test_router_grace.py`（6/6）并通过 `test_gateway_e2e.py`（3/3）。
-- [ ] **批次 3：P2 补发队列、大结果降级与幂等去重（待批次 2 审阅通过后推进）**
-  - [ ] C# / Python 客户端实现不绑定 `ws` 的补发队列与 `bridge_req_id` 去重表。
-  - [ ] 实现 `>1 MiB` 结果超限降级错误帧 `-32000 result exceeded replay limit` 并保留 `Completed` 标记。
+- [x] **批次 3：P2 补发队列、大结果降级与幂等去重（已完成）**
+  - [x] C# / Python 客户端实现不绑定 `ws` 的补发队列（TTL `60s`）与有界 LRU 幂等去重表（容量 `256`、TTL `120s`、`InProgress` 合并等待、`Completed` 直返、支持 `idempotency_key`）。
+  - [x] 实现 `>1 MiB` 结果超限降级错误帧 `-32000 result exceeded replay limit` 并保留 `Completed` 标记防重执行；Python 侧追踪 `_handle_rpc` 任务集合防孤儿任务。
 - [ ] **批次 4：端到端演练、UI 可选开关与文档同步（待批次 3 审阅通过后推进）**
   - [ ] 按需在 WPF 设置页增加 `BridgeUseProxy` 勾选框（如确认需要）。
   - [ ] 完成弱网/半开/重连压测与 `KNOWN_LIMITATIONS.md` / `DEPLOY_SERVER.md` 同步。

@@ -15,6 +15,8 @@ sys.path.insert(0, str(ROOT / "windows" / "agent-core-py"))
 
 import asyncio
 from mcp_agent_core.bridge_client import (
+    MAX_REPLAY_PAYLOAD_BYTES,
+    OVERSIZED_REPLAY_ERROR_MESSAGE,
     AgentBridgeClient,
     await_background_task_quietly,
     compute_backoff_seconds,
@@ -323,6 +325,77 @@ class AgentCoreTests(unittest.TestCase):
             bg = asyncio.create_task(_boom())
             with self.assertRaisesRegex(RuntimeError, "fatal bg error"):
                 await await_background_task_quietly(bg)
+
+        asyncio.run(_run())
+
+    def test_idempotency_replay_queue_and_oversized_degradation(self) -> None:
+        async def _run() -> None:
+            client = AgentBridgeClient(
+                ws_url="ws://127.0.0.1:1/agent-mcp/bridge/ws",
+                device_token="tok",
+                executor=self.exec,
+                idempotency_capacity=256,
+                idempotency_ttl_sec=120.0,
+                replay_ttl_sec=0.5,
+            )
+
+            # 1. InProgress coalescing + Completed cache hit with idempotency_key
+            exec_count = 0
+            gate: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+            async def _work() -> str:
+                nonlocal exec_count
+                exec_count += 1
+                return await gate
+
+            t1 = asyncio.create_task(client.execute_with_idempotency("req-1", "idem-1", _work))
+            t2 = asyncio.create_task(client.execute_with_idempotency("req-2", "idem-1", _work))
+            await asyncio.sleep(0.02)
+            gate.set_result('{"type":"bridge.rpc_result","bridge_req_id":"req-1","result":{"ok":true}}')
+            r1, r2 = await asyncio.gather(t1, t2)
+            self.assertEqual(exec_count, 1)
+            self.assertIn('"req-1"', r1)
+            self.assertIn('"req-2"', r2)
+
+            r3 = await client.execute_with_idempotency("req-3", "idem-1", _work)
+            self.assertEqual(exec_count, 1)
+            self.assertIn('"req-3"', r3)
+            self.assertEqual(client.idempotency_hit_count, 2)
+
+            # 2. >1 MiB oversized result keeps Completed marker & degrades replay to -32000 error frame
+            big_exec = 0
+            big_json = '{"type":"bridge.rpc_result","bridge_req_id":"big-1","result":{"data":"' + ("Z" * (MAX_REPLAY_PAYLOAD_BYTES + 64)) + '"}}'
+
+            async def _big_work() -> str:
+                nonlocal big_exec
+                big_exec += 1
+                return big_json
+
+            b1 = await client.execute_with_idempotency("big-1", "idem-big", _big_work)
+            self.assertEqual(big_exec, 1)
+            self.assertGreater(len(b1.encode("utf-8")), MAX_REPLAY_PAYLOAD_BYTES)
+
+            b2 = await client.execute_with_idempotency("big-2", "idem-big", _big_work)
+            self.assertEqual(big_exec, 1)
+            self.assertIn(OVERSIZED_REPLAY_ERROR_MESSAGE, b2)
+            self.assertIn("-32000", b2)
+
+            # 3. Replay queue drops expired, replays live & degrades oversized
+            client.enqueue_replay_result("old", '{"type":"bridge.rpc_result","bridge_req_id":"old","result":1}', now=10.0)
+            client.enqueue_replay_result("live", '{"type":"bridge.rpc_result","bridge_req_id":"live","result":2}', now=10.8)
+            client.enqueue_replay_result("big-1", big_json, now=10.8)
+
+            sent: list[str] = []
+
+            async def _send(raw: str) -> None:
+                sent.append(raw)
+
+            flushed = await client.flush_replay_queue(_send, now=10.9)
+            self.assertEqual(flushed, 2)
+            self.assertEqual(len(sent), 2)
+            self.assertIn('"live"', sent[0])
+            self.assertIn(OVERSIZED_REPLAY_ERROR_MESSAGE, sent[1])
+            self.assertEqual(client.replay_queue_size, 0)
 
         asyncio.run(_run())
 

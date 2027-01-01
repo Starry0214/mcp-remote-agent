@@ -18,6 +18,29 @@ public sealed class BridgeClient
     private static readonly TimeSpan DefaultHeartbeatTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan DefaultTlsProbeThrottle = TimeSpan.FromMinutes(10);
+    internal const int DefaultIdempotencyCapacity = 256;
+    internal const int DefaultIdempotencyTtlSeconds = 120;
+    internal const int DefaultReplayTtlSeconds = 60;
+    internal const int MaxReplayPayloadBytes = 1024 * 1024;
+    internal const string OversizedReplayErrorMessage = "result exceeded replay limit";
+
+    private sealed class IdempotencyEntry
+    {
+        public string Key { get; init; } = "";
+        public bool IsCompleted { get; set; }
+        public bool IsOversized { get; set; }
+        public string? CachedPayloadJson { get; set; }
+        public long CreatedMonoMs { get; init; }
+        public long ExpiresMonoMs { get; set; }
+        public TaskCompletionSource<string> Completion { get; init; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class ReplayItem
+    {
+        public string BridgeReqId { get; init; } = "";
+        public string PayloadJson { get; init; } = "";
+        public long ExpiresMonoMs { get; init; }
+    }
 
     private readonly AgentConfig _config;
     private readonly CredentialStore _credStore;
@@ -26,13 +49,22 @@ public sealed class BridgeClient
     private readonly TimeSpan _heartbeatTimeout;
     private readonly TimeSpan _sendTimeout;
     private readonly TimeSpan _tlsProbeThrottle;
+    private readonly int _idempotencyCapacity;
+    private readonly long _idempotencyTtlMs;
+    private readonly long _replayTtlMs;
     private CancellationTokenSource? _cts;
     private ClientWebSocket? _ws;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly object _cacheLock = new();
+    private readonly Dictionary<string, LinkedListNode<IdempotencyEntry>> _idempotencyMap = new(StringComparer.Ordinal);
+    private readonly LinkedList<IdempotencyEntry> _idempotencyLru = new();
+    private readonly object _replayLock = new();
+    private readonly List<ReplayItem> _replayQueue = new();
     private long _lastRxMonoMs;
     private long _lastPongMonoMs;
     private long _lastTlsProbeUnixMs;
     private int _tlsProbeInFlight;
+    internal int IdempotencyHitCount;
 
     public BridgeClient(AgentConfig config, CredentialStore credStore, ToolExecutor executor, MetricsCollector metrics)
         : this(config, credStore, executor, metrics, null, null, null)
@@ -46,7 +78,10 @@ public sealed class BridgeClient
         MetricsCollector metrics,
         TimeSpan? heartbeatTimeout = null,
         TimeSpan? sendTimeout = null,
-        TimeSpan? tlsProbeThrottle = null)
+        TimeSpan? tlsProbeThrottle = null,
+        int idempotencyCapacity = DefaultIdempotencyCapacity,
+        TimeSpan? idempotencyTtl = null,
+        TimeSpan? replayTtl = null)
     {
         _config = config;
         _credStore = credStore;
@@ -55,6 +90,9 @@ public sealed class BridgeClient
         _heartbeatTimeout = heartbeatTimeout ?? DefaultHeartbeatTimeout;
         _sendTimeout = sendTimeout ?? DefaultSendTimeout;
         _tlsProbeThrottle = tlsProbeThrottle ?? DefaultTlsProbeThrottle;
+        _idempotencyCapacity = Math.Max(1, idempotencyCapacity);
+        _idempotencyTtlMs = (long)(idempotencyTtl ?? TimeSpan.FromSeconds(DefaultIdempotencyTtlSeconds)).TotalMilliseconds;
+        _replayTtlMs = (long)(replayTtl ?? TimeSpan.FromSeconds(DefaultReplayTtlSeconds)).TotalMilliseconds;
     }
 
     internal static void ApplyProxySettings(ClientWebSocket ws, bool useProxy)
@@ -80,6 +118,244 @@ public sealed class BridgeClient
     }
 
     internal static long NowMonotonicMs() => Environment.TickCount64;
+
+    internal static string BuildOversizedReplayErrorJson(string bridgeReqId)
+    {
+        return JsonSerializer.Serialize(new
+        {
+            type = "bridge.rpc_result",
+            bridge_req_id = bridgeReqId,
+            error = new { code = -32000, message = OversizedReplayErrorMessage }
+        });
+    }
+
+    internal static string RewriteBridgeReqId(string payloadJson, string bridgeReqId)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return payloadJson;
+
+            var dict = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (var prop in root.EnumerateObject())
+            {
+                if (prop.Name == "bridge_req_id")
+                    dict[prop.Name] = bridgeReqId;
+                else
+                    dict[prop.Name] = prop.Value.Clone();
+            }
+            if (!dict.ContainsKey("bridge_req_id"))
+                dict["bridge_req_id"] = bridgeReqId;
+            return JsonSerializer.Serialize(dict);
+        }
+        catch
+        {
+            return payloadJson;
+        }
+    }
+
+    internal static string? ExtractIdempotencyKey(JsonElement root, JsonElement prms)
+    {
+        if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("idempotency_key", out var top) && top.ValueKind == JsonValueKind.String)
+        {
+            var s = top.GetString();
+            if (!string.IsNullOrWhiteSpace(s)) return s.Trim();
+        }
+        if (prms.ValueKind == JsonValueKind.Object)
+        {
+            if (prms.TryGetProperty("idempotency_key", out var pk) && pk.ValueKind == JsonValueKind.String)
+            {
+                var s = pk.GetString();
+                if (!string.IsNullOrWhiteSpace(s)) return s.Trim();
+            }
+            if (prms.TryGetProperty("arguments", out var args) && args.ValueKind == JsonValueKind.Object &&
+                args.TryGetProperty("idempotency_key", out var ak) && ak.ValueKind == JsonValueKind.String)
+            {
+                var s = ak.GetString();
+                if (!string.IsNullOrWhiteSpace(s)) return s.Trim();
+            }
+        }
+        return null;
+    }
+
+    private void PruneIdempotencyCacheLocked(long nowMs)
+    {
+        var node = _idempotencyLru.Last;
+        while (node is not null)
+        {
+            var prev = node.Previous;
+            if (node.Value.IsCompleted && nowMs >= node.Value.ExpiresMonoMs)
+            {
+                _idempotencyLru.Remove(node);
+                _idempotencyMap.Remove(node.Value.Key);
+            }
+            node = prev;
+        }
+        while (_idempotencyLru.Count > _idempotencyCapacity)
+        {
+            var last = _idempotencyLru.Last;
+            if (last is null) break;
+            _idempotencyLru.RemoveLast();
+            _idempotencyMap.Remove(last.Value.Key);
+        }
+    }
+
+    internal async Task<string> ExecuteWithIdempotencyAsync(
+        string bridgeReqId,
+        string? idempotencyKey,
+        Func<Task<string>> executeJsonAsync,
+        long? nowMonoMs = null)
+    {
+        var key = !string.IsNullOrWhiteSpace(idempotencyKey) ? idempotencyKey!.Trim() : bridgeReqId;
+        var nowMs = nowMonoMs ?? NowMonotonicMs();
+        IdempotencyEntry entry;
+        bool isOwner = false;
+
+        lock (_cacheLock)
+        {
+            PruneIdempotencyCacheLocked(nowMs);
+            if (_idempotencyMap.TryGetValue(key, out var existingNode))
+            {
+                entry = existingNode.Value;
+                _idempotencyLru.Remove(existingNode);
+                _idempotencyLru.AddFirst(existingNode);
+                Interlocked.Increment(ref IdempotencyHitCount);
+
+                if (entry.IsCompleted)
+                {
+                    var payload = entry.IsOversized || entry.CachedPayloadJson is null
+                        ? BuildOversizedReplayErrorJson(bridgeReqId)
+                        : RewriteBridgeReqId(entry.CachedPayloadJson, bridgeReqId);
+                    return payload;
+                }
+            }
+            else
+            {
+                entry = new IdempotencyEntry
+                {
+                    Key = key,
+                    CreatedMonoMs = nowMs,
+                    ExpiresMonoMs = nowMs + _idempotencyTtlMs
+                };
+                var node = new LinkedListNode<IdempotencyEntry>(entry);
+                _idempotencyLru.AddFirst(node);
+                _idempotencyMap[key] = node;
+                PruneIdempotencyCacheLocked(nowMs);
+                isOwner = true;
+            }
+        }
+
+        if (!isOwner)
+        {
+            var sharedPayload = await entry.Completion.Task;
+            return RewriteBridgeReqId(sharedPayload, bridgeReqId);
+        }
+
+        string producedJson;
+        try
+        {
+            producedJson = await executeJsonAsync();
+        }
+        catch (Exception ex)
+        {
+            producedJson = JsonSerializer.Serialize(new
+            {
+                type = "bridge.rpc_result",
+                bridge_req_id = bridgeReqId,
+                error = new { code = -32000, message = SecurityRedactor.Redact(ex.Message) }
+            });
+        }
+
+        var byteLen = Encoding.UTF8.GetByteCount(producedJson);
+        var oversized = byteLen > MaxReplayPayloadBytes;
+        var replaySafeJson = oversized ? BuildOversizedReplayErrorJson(bridgeReqId) : producedJson;
+
+        lock (_cacheLock)
+        {
+            entry.IsCompleted = true;
+            entry.IsOversized = oversized;
+            entry.CachedPayloadJson = oversized ? null : producedJson;
+            entry.ExpiresMonoMs = (nowMonoMs ?? NowMonotonicMs()) + _idempotencyTtlMs;
+        }
+        entry.Completion.TrySetResult(replaySafeJson);
+        return producedJson;
+    }
+
+    internal int ReplayQueueCount
+    {
+        get
+        {
+            lock (_replayLock)
+            {
+                return _replayQueue.Count;
+            }
+        }
+    }
+
+    internal void EnqueueReplayResult(string bridgeReqId, string rawPayloadJson, long? nowMonoMs = null)
+    {
+        var nowMs = nowMonoMs ?? NowMonotonicMs();
+        var bytes = Encoding.UTF8.GetByteCount(rawPayloadJson);
+        var safeJson = bytes > MaxReplayPayloadBytes
+            ? BuildOversizedReplayErrorJson(bridgeReqId)
+            : rawPayloadJson;
+
+        lock (_replayLock)
+        {
+            _replayQueue.RemoveAll(item => nowMs >= item.ExpiresMonoMs || item.BridgeReqId == bridgeReqId);
+            _replayQueue.Add(new ReplayItem
+            {
+                BridgeReqId = bridgeReqId,
+                PayloadJson = safeJson,
+                ExpiresMonoMs = nowMs + _replayTtlMs
+            });
+            if (_replayQueue.Count > DefaultIdempotencyCapacity)
+                _replayQueue.RemoveAt(0);
+        }
+    }
+
+    internal async Task<int> FlushReplayQueueAsync(Func<string, Task> sendRawJsonAsync, long? nowMonoMs = null)
+    {
+        var nowMs = nowMonoMs ?? NowMonotonicMs();
+        List<ReplayItem> pending;
+        lock (_replayLock)
+        {
+            _replayQueue.RemoveAll(item => nowMs >= item.ExpiresMonoMs);
+            if (_replayQueue.Count == 0)
+                return 0;
+            pending = new List<ReplayItem>(_replayQueue);
+            _replayQueue.Clear();
+        }
+
+        int flushed = 0;
+        for (int i = 0; i < pending.Count; i++)
+        {
+            var item = pending[i];
+            if ((nowMonoMs ?? NowMonotonicMs()) >= item.ExpiresMonoMs)
+                continue;
+            try
+            {
+                await sendRawJsonAsync(item.PayloadJson);
+                flushed++;
+            }
+            catch
+            {
+                lock (_replayLock)
+                {
+                    var curMs = nowMonoMs ?? NowMonotonicMs();
+                    for (int j = pending.Count - 1; j >= i; j--)
+                    {
+                        if (curMs < pending[j].ExpiresMonoMs)
+                            _replayQueue.Insert(0, pending[j]);
+                    }
+                }
+                break;
+            }
+        }
+        return flushed;
+    }
 
     internal void MarkActivity(bool isPong = false, long? nowMonoMs = null)
     {
@@ -246,6 +522,9 @@ public sealed class BridgeClient
                     protocol_version = "2025-03-26",
                     paused = _executor.Paused
                 }, sessionCt);
+
+                // Replay any pending rpc_result frames queued during a previous disconnect.
+                await FlushReplayQueueAsync(raw => SendRawJsonAsync(ws, raw, sessionCt));
 
                 var hbTask = HeartbeatLoopAsync(ws, hbCts.Token, abortSession);
                 var wdTask = WatchdogLoopAsync(ws, hbCts.Token, abortSession);
@@ -471,35 +750,54 @@ public sealed class BridgeClient
                 var reqId = root.GetProperty("bridge_req_id").GetString() ?? "";
                 var method = root.GetProperty("method").GetString() ?? "";
                 var prms = root.TryGetProperty("params", out var p) ? p.Clone() : default;
+                var idemKey = ExtractIdempotencyKey(root, prms);
                 var clientObj = root.TryGetProperty("client", out var c) ? c : default;
                 var clientName = clientObj.ValueKind == JsonValueKind.Object && clientObj.TryGetProperty("name", out var cn) ? cn.GetString() ?? "unknown" : "unknown";
                 var sessionId = clientObj.ValueKind == JsonValueKind.Object && clientObj.TryGetProperty("session_id", out var sid) ? sid.GetString() ?? "" : "";
                 _ = Task.Run(async () =>
                 {
                     Interlocked.Increment(ref _metrics.RequestsTotal);
+                    var rawResult = await ExecuteWithIdempotencyAsync(reqId, idemKey, async () =>
+                    {
+                        try
+                        {
+                            object res = method == "tools/list"
+                                ? _executor.GetToolsList()
+                                : method == "tools/call"
+                                    ? await _executor.CallToolAsync(prms.GetProperty("name").GetString() ?? "", prms.TryGetProperty("arguments", out var a) ? a : default, clientName, reqId, sessionId)
+                                    : throw new InvalidOperationException($"不支持的方法: {method}");
+                            Interlocked.Increment(ref _metrics.RequestsSucceeded);
+                            return JsonSerializer.Serialize(new { type = "bridge.rpc_result", bridge_req_id = reqId, result = res });
+                        }
+                        catch (Exception ex)
+                        {
+                            Interlocked.Increment(ref _metrics.RequestsFailed);
+                            return JsonSerializer.Serialize(new { type = "bridge.rpc_result", bridge_req_id = reqId, error = new { code = -32000, message = SecurityRedactor.Redact(ex.Message) } });
+                        }
+                    });
+
                     try
                     {
-                        object res = method == "tools/list"
-                            ? _executor.GetToolsList()
-                            : method == "tools/call"
-                                ? await _executor.CallToolAsync(prms.GetProperty("name").GetString() ?? "", prms.TryGetProperty("arguments", out var a) ? a : default, clientName, reqId, sessionId)
-                                : throw new InvalidOperationException($"不支持的方法: {method}");
-                        Interlocked.Increment(ref _metrics.RequestsSucceeded);
-                        await SendJsonAsync(ws, new { type = "bridge.rpc_result", bridge_req_id = reqId, result = res }, ct);
+                        await SendRawJsonAsync(ws, rawResult, ct);
                     }
-                    catch (Exception ex)
+                    catch
                     {
-                        Interlocked.Increment(ref _metrics.RequestsFailed);
-                        await SendJsonAsync(ws, new { type = "bridge.rpc_result", bridge_req_id = reqId, error = new { code = -32000, message = SecurityRedactor.Redact(ex.Message) } }, ct);
+                        // Do not bind to old ws; queue raw payload (or lightweight >1 MiB error) for next reconnect.
+                        EnqueueReplayResult(reqId, rawResult);
                     }
-                }, ct);
+                }, CancellationToken.None);
             }
         }
     }
 
     private async Task SendJsonAsync(ClientWebSocket ws, object payload, CancellationToken ct)
     {
-        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+        await SendRawJsonAsync(ws, JsonSerializer.Serialize(payload), ct);
+    }
+
+    private async Task SendRawJsonAsync(ClientWebSocket ws, string rawJson, CancellationToken ct)
+    {
+        var bytes = Encoding.UTF8.GetBytes(rawJson);
         await _sendLock.WaitAsync(ct);
         try
         {

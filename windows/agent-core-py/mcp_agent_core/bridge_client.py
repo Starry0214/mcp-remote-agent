@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import ssl
 import sys
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 from urllib.parse import urlsplit
 
 # Reuse stdlib RFC 6455 codec from server package if available on sys.path,
@@ -36,6 +39,14 @@ import os
 from . import __version__
 from .tools import ToolExecutor
 
+_LOGGER = logging.getLogger("mcp_agent_core.bridge_client")
+
+DEFAULT_IDEMPOTENCY_CAPACITY = 256
+DEFAULT_IDEMPOTENCY_TTL_SEC = 120.0
+DEFAULT_REPLAY_TTL_SEC = 60.0
+MAX_REPLAY_PAYLOAD_BYTES = 1024 * 1024
+OVERSIZED_REPLAY_ERROR_MESSAGE = "result exceeded replay limit"
+
 
 def compute_backoff_seconds(attempt: int, base: float = 1.0, cap: float = 60.0, jitter: float = 0.25) -> float:
     """Exponential backoff with symmetric jitter."""
@@ -55,6 +66,60 @@ async def await_background_task_quietly(task: asyncio.Task[Any]) -> None:
         await task
     except asyncio.CancelledError:
         pass
+
+
+def build_oversized_replay_error_json(bridge_req_id: str) -> str:
+    return json.dumps(
+        {
+            "type": "bridge.rpc_result",
+            "bridge_req_id": bridge_req_id,
+            "error": {"code": -32000, "message": OVERSIZED_REPLAY_ERROR_MESSAGE},
+        },
+        ensure_ascii=False,
+    )
+
+
+def rewrite_bridge_req_id(raw_json: str, bridge_req_id: str) -> str:
+    try:
+        data = json.loads(raw_json)
+        if isinstance(data, dict):
+            data["bridge_req_id"] = bridge_req_id
+            return json.dumps(data, ensure_ascii=False)
+    except Exception:
+        pass
+    return raw_json
+
+
+def extract_idempotency_key(msg: Dict[str, Any], params: Dict[str, Any]) -> Optional[str]:
+    top = msg.get("idempotency_key")
+    if isinstance(top, str) and top.strip():
+        return top.strip()
+    pk = params.get("idempotency_key")
+    if isinstance(pk, str) and pk.strip():
+        return pk.strip()
+    args = params.get("arguments")
+    if isinstance(args, dict):
+        ak = args.get("idempotency_key")
+        if isinstance(ak, str) and ak.strip():
+            return ak.strip()
+    return None
+
+
+@dataclass
+class _IdempotencyEntry:
+    key: str
+    future: asyncio.Future[str]
+    expires_at: float
+    completed: bool = False
+    oversized: bool = False
+    cached_json: Optional[str] = None
+
+
+@dataclass
+class _ReplayItem:
+    bridge_req_id: str
+    payload_json: str
+    expires_at: float
 
 
 class RuntimeMetrics:
@@ -95,6 +160,9 @@ class AgentBridgeClient:
         heartbeat_timeout_sec: float = 60.0,
         send_timeout_sec: float = 10.0,
         protocol_version: str = "2025-03-26",
+        idempotency_capacity: int = DEFAULT_IDEMPOTENCY_CAPACITY,
+        idempotency_ttl_sec: float = DEFAULT_IDEMPOTENCY_TTL_SEC,
+        replay_ttl_sec: float = DEFAULT_REPLAY_TTL_SEC,
     ) -> None:
         self.ws_url = ws_url
         self.device_token = device_token
@@ -103,11 +171,18 @@ class AgentBridgeClient:
         self.heartbeat_timeout_sec = float(heartbeat_timeout_sec)
         self.send_timeout_sec = float(send_timeout_sec)
         self.protocol_version = protocol_version
+        self.idempotency_capacity = max(1, int(idempotency_capacity))
+        self.idempotency_ttl_sec = float(idempotency_ttl_sec)
+        self.replay_ttl_sec = float(replay_ttl_sec)
         self.metrics = RuntimeMetrics()
         self._stop_event = asyncio.Event()
         self._ws: Optional[WebSocketConnection] = None
         self.last_rx_at: float = 0.0
         self.last_pong_at: float = 0.0
+        self._idempotency_cache: "OrderedDict[str, _IdempotencyEntry]" = OrderedDict()
+        self._replay_queue: list[_ReplayItem] = []
+        self._rpc_tasks: set[asyncio.Task[Any]] = set()
+        self.idempotency_hit_count: int = 0
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -134,6 +209,115 @@ class AgentBridgeClient:
 
     def is_heartbeat_timed_out(self, *, now: Optional[float] = None) -> bool:
         return self.get_heartbeat_timeout_reason(now=now) is not None
+
+    def _prune_idempotency_cache(self, now: float) -> None:
+        expired = [k for k, v in self._idempotency_cache.items() if v.completed and now >= v.expires_at]
+        for k in expired:
+            self._idempotency_cache.pop(k, None)
+        while len(self._idempotency_cache) > self.idempotency_capacity:
+            self._idempotency_cache.popitem(last=False)
+
+    async def execute_with_idempotency(
+        self,
+        bridge_req_id: str,
+        idempotency_key: Optional[str],
+        coro_factory: Callable[[], Awaitable[str]],
+        *,
+        now: Optional[float] = None,
+    ) -> str:
+        key = idempotency_key.strip() if (isinstance(idempotency_key, str) and idempotency_key.strip()) else bridge_req_id
+        cur = time.monotonic() if now is None else now
+        self._prune_idempotency_cache(cur)
+
+        existing = self._idempotency_cache.get(key)
+        if existing is not None:
+            self._idempotency_cache.move_to_end(key)
+            self.idempotency_hit_count += 1
+            _LOGGER.info("idempotency_hit key=%s req_id=%s completed=%s", key, bridge_req_id, existing.completed)
+            if existing.completed:
+                if existing.oversized or existing.cached_json is None:
+                    return build_oversized_replay_error_json(bridge_req_id)
+                return rewrite_bridge_req_id(existing.cached_json, bridge_req_id)
+            shared_json = await existing.future
+            return rewrite_bridge_req_id(shared_json, bridge_req_id)
+
+        loop = asyncio.get_running_loop()
+        entry = _IdempotencyEntry(
+            key=key,
+            future=loop.create_future(),
+            expires_at=cur + self.idempotency_ttl_sec,
+        )
+        self._idempotency_cache[key] = entry
+        self._prune_idempotency_cache(cur)
+
+        try:
+            produced_json = await coro_factory()
+        except Exception as exc:
+            produced_json = json.dumps(
+                {
+                    "type": "bridge.rpc_result",
+                    "bridge_req_id": bridge_req_id,
+                    "error": {"code": -32000, "message": str(exc)},
+                },
+                ensure_ascii=False,
+            )
+
+        oversized = len(produced_json.encode("utf-8")) > MAX_REPLAY_PAYLOAD_BYTES
+        replay_safe_json = build_oversized_replay_error_json(bridge_req_id) if oversized else produced_json
+        entry.completed = True
+        entry.oversized = oversized
+        entry.cached_json = None if oversized else produced_json
+        entry.expires_at = (time.monotonic() if now is None else now) + self.idempotency_ttl_sec
+        if not entry.future.done():
+            entry.future.set_result(replay_safe_json)
+        return produced_json
+
+    @property
+    def replay_queue_size(self) -> int:
+        return len(self._replay_queue)
+
+    def enqueue_replay_result(self, bridge_req_id: str, raw_json: str, *, now: Optional[float] = None) -> None:
+        cur = time.monotonic() if now is None else now
+        safe_json = (
+            build_oversized_replay_error_json(bridge_req_id)
+            if len(raw_json.encode("utf-8")) > MAX_REPLAY_PAYLOAD_BYTES
+            else raw_json
+        )
+        self._replay_queue = [
+            item for item in self._replay_queue if cur < item.expires_at and item.bridge_req_id != bridge_req_id
+        ]
+        self._replay_queue.append(
+            _ReplayItem(
+                bridge_req_id=bridge_req_id,
+                payload_json=safe_json,
+                expires_at=cur + self.replay_ttl_sec,
+            )
+        )
+        if len(self._replay_queue) > DEFAULT_IDEMPOTENCY_CAPACITY:
+            self._replay_queue.pop(0)
+
+    async def flush_replay_queue(
+        self,
+        send_raw_fn: Callable[[str], Awaitable[None]],
+        *,
+        now: Optional[float] = None,
+    ) -> int:
+        cur = time.monotonic() if now is None else now
+        pending = [item for item in self._replay_queue if cur < item.expires_at]
+        self._replay_queue.clear()
+        flushed = 0
+        for idx, item in enumerate(pending):
+            check_now = time.monotonic() if now is None else now
+            if check_now >= item.expires_at:
+                continue
+            try:
+                await send_raw_fn(item.payload_json)
+                flushed += 1
+            except Exception:
+                remaining = [p for p in pending[idx:] if (time.monotonic() if now is None else now) < p.expires_at]
+                self._replay_queue = remaining + self._replay_queue
+                break
+        return flushed
 
     async def _connect_once(self) -> WebSocketConnection:
         parsed = urlsplit(self.ws_url)
@@ -165,10 +349,12 @@ class AgentBridgeClient:
             raise ConnectionError(f"Bridge WS handshake failed: {status_line}")
         return WebSocketConnection(reader, writer, is_client=True, max_frame_bytes=4 * 1024 * 1024)
 
-    async def _send_json(self, ws: WebSocketConnection, payload: Dict[str, Any]) -> None:
-        raw = json.dumps(payload, ensure_ascii=False)
+    async def _send_raw_json(self, ws: WebSocketConnection, raw: str) -> None:
         self.metrics.bytes_sent += len(raw.encode("utf-8"))
         await ws.send_text(raw)
+
+    async def _send_json(self, ws: WebSocketConnection, payload: Dict[str, Any]) -> None:
+        await self._send_raw_json(ws, json.dumps(payload, ensure_ascii=False))
 
     async def _force_close_ws(self, ws: WebSocketConnection) -> None:
         try:
@@ -198,6 +384,8 @@ class AgentBridgeClient:
                 "paused": self.executor.paused,
             },
         )
+        # Flush any results queued while disconnected through the new active ws.
+        await self.flush_replay_queue(lambda raw: self._send_raw_json(ws, raw))
 
         session_stop = asyncio.Event()
         abort_reason: list[str] = []
@@ -227,7 +415,9 @@ class AgentBridgeClient:
                     if isinstance(sent_ts, (int, float)):
                         self.metrics.last_rtt_ms = round(time.time() * 1000 - sent_ts, 2)
                 elif mtype == "bridge.rpc_request":
-                    asyncio.create_task(self._handle_rpc(ws, msg))
+                    task = asyncio.create_task(self._handle_rpc(ws, msg))
+                    self._rpc_tasks.add(task)
+                    task.add_done_callback(self._rpc_tasks.discard)
         finally:
             session_stop.set()
             for task in (hb_task, wd_task):
@@ -330,55 +520,60 @@ class AgentBridgeClient:
         bridge_req_id = str(msg.get("bridge_req_id", ""))
         method = str(msg.get("method", ""))
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        idem_key = extract_idempotency_key(msg, params)
         client = msg.get("client") if isinstance(msg.get("client"), dict) else {}
         client_name = str(client.get("name", "unknown"))
         session_id = str(client.get("session_id", "") or "")
 
         self.metrics.requests_total += 1
-        try:
-            if method == "tools/list":
-                result = self.executor.list_tools()
-            elif method == "tools/call":
-                tool_name = str(params.get("name", ""))
-                arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-                result = await asyncio.to_thread(self.executor.call_tool, tool_name, arguments, client_name, session_id)
-            else:
-                await self._send_json(
-                    ws,
-                    {
-                        "type": "bridge.rpc_result",
-                        "bridge_req_id": bridge_req_id,
-                        "error": {"code": -32601, "message": f"Method not found: {method}"},
-                    },
-                )
-                self.metrics.requests_failed += 1
-                return
 
-            self.metrics.requests_succeeded += 1
-            await self._send_json(
-                ws,
-                {
-                    "type": "bridge.rpc_result",
-                    "bridge_req_id": bridge_req_id,
-                    "result": result,
-                },
-            )
-        except WebSocketClosed:
-            self.metrics.requests_failed += 1
-        except Exception as exc:
-            self.metrics.requests_failed += 1
-            if not ws.closed:
-                try:
-                    await self._send_json(
-                        ws,
+        async def _execute() -> str:
+            try:
+                if method == "tools/list":
+                    result = self.executor.list_tools()
+                elif method == "tools/call":
+                    tool_name = str(params.get("name", ""))
+                    arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                    result = await asyncio.to_thread(
+                        self.executor.call_tool, tool_name, arguments, client_name, session_id
+                    )
+                else:
+                    self.metrics.requests_failed += 1
+                    return json.dumps(
                         {
                             "type": "bridge.rpc_result",
                             "bridge_req_id": bridge_req_id,
-                            "error": {"code": -32000, "message": str(exc)},
+                            "error": {"code": -32601, "message": f"Method not found: {method}"},
                         },
+                        ensure_ascii=False,
                     )
-                except WebSocketClosed:
-                    pass
+
+                self.metrics.requests_succeeded += 1
+                return json.dumps(
+                    {
+                        "type": "bridge.rpc_result",
+                        "bridge_req_id": bridge_req_id,
+                        "result": result,
+                    },
+                    ensure_ascii=False,
+                )
+            except Exception as exc:
+                self.metrics.requests_failed += 1
+                return json.dumps(
+                    {
+                        "type": "bridge.rpc_result",
+                        "bridge_req_id": bridge_req_id,
+                        "error": {"code": -32000, "message": str(exc)},
+                    },
+                    ensure_ascii=False,
+                )
+
+        raw_result = await self.execute_with_idempotency(bridge_req_id, idem_key, _execute)
+        try:
+            await self._send_raw_json(ws, raw_result)
+        except Exception:
+            # Never bind replay queue to old ws instance; store raw payload (or >1 MiB error frame).
+            self.enqueue_replay_result(bridge_req_id, raw_result)
 
     async def run_forever(self) -> None:
         attempt = 0

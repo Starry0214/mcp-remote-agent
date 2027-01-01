@@ -275,4 +275,110 @@ public sealed class BridgeClientResilienceTests : IDisposable
         Assert.True(client.TryBeginTlsProbe(t0.AddMinutes(10).AddSeconds(1)));
         client.EndTlsProbe(succeeded: true, now: t0.AddMinutes(10).AddSeconds(1));
     }
+
+    [Fact]
+    public async Task Idempotency_CoalescesInProgress_AndServesCompletedFromCache()
+    {
+        var client = new BridgeClient(_config, _credStore, _executor, _metrics);
+        int executions = 0;
+        var gate = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var t1 = client.ExecuteWithIdempotencyAsync("req-1", "idem-abc", async () =>
+        {
+            Interlocked.Increment(ref executions);
+            return await gate.Task;
+        });
+        var t2 = client.ExecuteWithIdempotencyAsync("req-2", "idem-abc", async () =>
+        {
+            Interlocked.Increment(ref executions);
+            return await gate.Task;
+        });
+
+        await Task.Delay(30);
+        gate.SetResult(JsonSerializer.Serialize(new { type = "bridge.rpc_result", bridge_req_id = "req-1", result = new { ok = true } }));
+
+        var r1 = await t1;
+        var r2 = await t2;
+        Assert.Equal(1, executions);
+        Assert.Contains("\"req-1\"", r1);
+        Assert.Contains("\"req-2\"", r2);
+        Assert.Equal(1, client.IdempotencyHitCount);
+
+        // Third call after completion hits Completed cache without re-executing.
+        var r3 = await client.ExecuteWithIdempotencyAsync("req-3", "idem-abc", () =>
+        {
+            Interlocked.Increment(ref executions);
+            return Task.FromResult("{}");
+        });
+        Assert.Equal(1, executions);
+        Assert.Contains("\"req-3\"", r3);
+        Assert.Equal(2, client.IdempotencyHitCount);
+    }
+
+    [Fact]
+    public async Task OversizedResult_DegradesToLightweightReplayError_AndKeepsCompletedMarker()
+    {
+        var client = new BridgeClient(_config, _credStore, _executor, _metrics);
+        int executions = 0;
+        var bigPayload = new string('X', BridgeClient.MaxReplayPayloadBytes + 128);
+        var fullJson = JsonSerializer.Serialize(new
+        {
+            type = "bridge.rpc_result",
+            bridge_req_id = "req-big-1",
+            result = new { data = bigPayload }
+        });
+
+        var first = await client.ExecuteWithIdempotencyAsync("req-big-1", "idem-big", () =>
+        {
+            Interlocked.Increment(ref executions);
+            return Task.FromResult(fullJson);
+        });
+        Assert.Equal(1, executions);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(first) > BridgeClient.MaxReplayPayloadBytes);
+
+        // Repeat call hits Completed + Oversized marker -> returns lightweight error without re-running.
+        var second = await client.ExecuteWithIdempotencyAsync("req-big-2", "idem-big", () =>
+        {
+            Interlocked.Increment(ref executions);
+            return Task.FromResult("{}");
+        });
+        Assert.Equal(1, executions);
+        Assert.Contains(BridgeClient.OversizedReplayErrorMessage, second);
+        Assert.Contains("-32000", second);
+
+        // Enqueue oversized result into replay queue -> degraded error frame queued.
+        client.EnqueueReplayResult("req-big-1", fullJson);
+        Assert.Equal(1, client.ReplayQueueCount);
+        var replayed = new List<string>();
+        int flushed = await client.FlushReplayQueueAsync(json =>
+        {
+            replayed.Add(json);
+            return Task.CompletedTask;
+        });
+        Assert.Equal(1, flushed);
+        Assert.Equal(0, client.ReplayQueueCount);
+        Assert.Contains(BridgeClient.OversizedReplayErrorMessage, replayed[0]);
+        Assert.Contains("\"req-big-1\"", replayed[0]);
+    }
+
+    [Fact]
+    public async Task ReplayQueue_FlushesOnReconnect_AndDropsExpired()
+    {
+        var client = new BridgeClient(_config, _credStore, _executor, _metrics, replayTtl: TimeSpan.FromMilliseconds(500));
+        long t0 = 5_000_000;
+        client.EnqueueReplayResult("req-old", "{\"type\":\"bridge.rpc_result\",\"bridge_req_id\":\"req-old\",\"result\":1}", nowMonoMs: t0 - 1000);
+        client.EnqueueReplayResult("req-live", "{\"type\":\"bridge.rpc_result\",\"bridge_req_id\":\"req-live\",\"result\":2}", nowMonoMs: t0);
+
+        var sent = new List<string>();
+        int flushed = await client.FlushReplayQueueAsync(json =>
+        {
+            sent.Add(json);
+            return Task.CompletedTask;
+        }, nowMonoMs: t0 + 100);
+
+        Assert.Equal(1, flushed);
+        Assert.Single(sent);
+        Assert.Contains("req-live", sent[0]);
+        Assert.Equal(0, client.ReplayQueueCount);
+    }
 }
