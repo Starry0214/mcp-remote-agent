@@ -44,6 +44,11 @@ def compute_backoff_seconds(attempt: int, base: float = 1.0, cap: float = 60.0, 
     return max(0.5, exp + random.uniform(-spread, spread))
 
 
+def compute_watchdog_interval(heartbeat_interval_sec: float) -> float:
+    """Watchdog check interval: min(heartbeat_interval_sec, 10s), bounded above 0.02s."""
+    return max(0.02, min(float(heartbeat_interval_sec), 10.0))
+
+
 class RuntimeMetrics:
     def __init__(self) -> None:
         self.started_at = time.time()
@@ -78,17 +83,23 @@ class AgentBridgeClient:
         ws_url: str,
         device_token: str,
         executor: ToolExecutor,
-        heartbeat_interval_sec: int = 20,
+        heartbeat_interval_sec: float = 20,
+        heartbeat_timeout_sec: float = 60.0,
+        send_timeout_sec: float = 10.0,
         protocol_version: str = "2025-03-26",
     ) -> None:
         self.ws_url = ws_url
         self.device_token = device_token
         self.executor = executor
-        self.heartbeat_interval_sec = heartbeat_interval_sec
+        self.heartbeat_interval_sec = float(heartbeat_interval_sec)
+        self.heartbeat_timeout_sec = float(heartbeat_timeout_sec)
+        self.send_timeout_sec = float(send_timeout_sec)
         self.protocol_version = protocol_version
         self.metrics = RuntimeMetrics()
         self._stop_event = asyncio.Event()
         self._ws: Optional[WebSocketConnection] = None
+        self.last_rx_at: float = 0.0
+        self.last_pong_at: float = 0.0
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -98,6 +109,19 @@ class AgentBridgeClient:
     def set_paused(self, paused: bool) -> None:
         self.executor.paused = paused
         self.metrics.state = "paused" if paused else ("connected" if self._ws and not self._ws.closed else "disconnected")
+
+    def mark_activity(self, *, is_pong: bool = False, now: Optional[float] = None) -> None:
+        ts = time.monotonic() if now is None else now
+        self.last_rx_at = ts
+        if is_pong:
+            self.last_pong_at = ts
+
+    def is_heartbeat_timed_out(self, *, now: Optional[float] = None) -> bool:
+        last_active = max(self.last_rx_at, self.last_pong_at)
+        if last_active <= 0.0:
+            return False
+        cur = time.monotonic() if now is None else now
+        return (cur - last_active) > self.heartbeat_timeout_sec
 
     async def _connect_once(self) -> WebSocketConnection:
         parsed = urlsplit(self.ws_url)
@@ -134,12 +158,24 @@ class AgentBridgeClient:
         self.metrics.bytes_sent += len(raw.encode("utf-8"))
         await ws.send_text(raw)
 
+    async def _force_close_ws(self, ws: WebSocketConnection) -> None:
+        try:
+            await asyncio.wait_for(ws.close(1001, "heartbeat failure"), timeout=1.0)
+        except Exception:
+            try:
+                writer = getattr(ws, "writer", None) or getattr(ws, "_writer", None)
+                if writer is not None:
+                    writer.close()
+            except Exception:
+                pass
+
     async def run_session_once(self) -> None:
         self.metrics.state = "connecting"
         ws = await self._connect_once()
         self._ws = ws
         self.metrics.state = "paused" if self.executor.paused else "connected"
         self.metrics.last_error = ""
+        self.mark_activity(is_pong=True)
 
         await self._send_json(
             ws,
@@ -151,49 +187,127 @@ class AgentBridgeClient:
             },
         )
 
-        hb_task = asyncio.create_task(self._heartbeat_loop(ws))
+        session_stop = asyncio.Event()
+        abort_reason: list[str] = []
+
+        def on_abort(reason: str) -> None:
+            if not abort_reason:
+                abort_reason.append(reason)
+            self.metrics.last_error = reason
+            session_stop.set()
+
+        hb_task = asyncio.create_task(self._heartbeat_loop(ws, session_stop, on_abort))
+        wd_task = asyncio.create_task(self._watchdog_loop(ws, session_stop, on_abort))
         try:
-            while not self._stop_event.is_set() and not ws.closed:
+            while not self._stop_event.is_set() and not session_stop.is_set() and not ws.closed:
                 raw = await ws.recv_text()
                 if raw is None:
                     break
+                self.mark_activity(is_pong=False)
                 self.metrics.bytes_received += len(raw.encode("utf-8"))
                 msg = json.loads(raw)
                 if not isinstance(msg, dict):
                     continue
                 mtype = msg.get("type", "")
                 if mtype == "bridge.pong":
+                    self.mark_activity(is_pong=True)
                     sent_ts = msg.get("client_ts_ms")
                     if isinstance(sent_ts, (int, float)):
                         self.metrics.last_rtt_ms = round(time.time() * 1000 - sent_ts, 2)
                 elif mtype == "bridge.rpc_request":
                     asyncio.create_task(self._handle_rpc(ws, msg))
         finally:
-            hb_task.cancel()
-            try:
-                await hb_task
-            except asyncio.CancelledError:
-                pass
+            session_stop.set()
+            for task in (hb_task, wd_task):
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
             await ws.close(1000, "session ended")
             self._ws = None
             if not self._stop_event.is_set():
                 self.metrics.state = "reconnecting"
 
-    async def _heartbeat_loop(self, ws: WebSocketConnection) -> None:
+        if abort_reason and not self._stop_event.is_set():
+            raise ConnectionError(abort_reason[0])
+
+    async def _heartbeat_loop(
+        self,
+        ws: WebSocketConnection,
+        session_stop: Optional[asyncio.Event] = None,
+        on_abort: Optional[Any] = None,
+    ) -> None:
         while not self._stop_event.is_set() and not ws.closed:
-            await asyncio.sleep(self.heartbeat_interval_sec)
-            if ws.closed:
+            if session_stop is not None and session_stop.is_set():
                 break
-            await self._send_json(ws, {"type": "bridge.ping", "client_ts_ms": int(time.time() * 1000)})
-            await self._send_json(
-                ws,
-                {
-                    "type": "bridge.status",
-                    "paused": self.executor.paused,
-                    "active_jobs": self.executor.jobs.active_count(),
-                    "queued_jobs": self.executor.jobs.queued_count(),
-                },
-            )
+            try:
+                if session_stop is not None:
+                    try:
+                        await asyncio.wait_for(session_stop.wait(), timeout=self.heartbeat_interval_sec)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(self.heartbeat_interval_sec)
+            except asyncio.CancelledError:
+                break
+
+            if self._stop_event.is_set() or ws.closed or (session_stop is not None and session_stop.is_set()):
+                break
+
+            try:
+                await asyncio.wait_for(
+                    self._send_json(ws, {"type": "bridge.ping", "client_ts_ms": int(time.time() * 1000)}),
+                    timeout=self.send_timeout_sec,
+                )
+                await asyncio.wait_for(
+                    self._send_json(
+                        ws,
+                        {
+                            "type": "bridge.status",
+                            "paused": self.executor.paused,
+                            "active_jobs": self.executor.jobs.active_count(),
+                            "queued_jobs": self.executor.jobs.queued_count(),
+                        },
+                    ),
+                    timeout=self.send_timeout_sec,
+                )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                reason = f"heartbeat send failed: {exc}"
+                if on_abort is not None:
+                    on_abort(reason)
+                else:
+                    self.metrics.last_error = reason
+                await self._force_close_ws(ws)
+                break
+
+    async def _watchdog_loop(
+        self,
+        ws: WebSocketConnection,
+        session_stop: asyncio.Event,
+        on_abort: Any,
+    ) -> None:
+        check_interval = compute_watchdog_interval(self.heartbeat_interval_sec)
+        while not self._stop_event.is_set() and not session_stop.is_set() and not ws.closed:
+            try:
+                await asyncio.wait_for(session_stop.wait(), timeout=check_interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                break
+
+            if self._stop_event.is_set() or session_stop.is_set() or ws.closed:
+                break
+
+            if self.is_heartbeat_timed_out():
+                reason = f"heartbeat timeout (>{self.heartbeat_timeout_sec:.1f}s)"
+                on_abort(reason)
+                await self._force_close_ws(ws)
+                break
 
     async def _handle_rpc(self, ws: WebSocketConnection, msg: Dict[str, Any]) -> None:
         bridge_req_id = str(msg.get("bridge_req_id", ""))

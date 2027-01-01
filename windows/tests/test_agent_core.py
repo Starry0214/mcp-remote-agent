@@ -13,7 +13,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "windows" / "agent-core-py"))
 
-from mcp_agent_core.bridge_client import compute_backoff_seconds
+import asyncio
+from mcp_agent_core.bridge_client import (
+    AgentBridgeClient,
+    compute_backoff_seconds,
+    compute_watchdog_interval,
+)
 from mcp_agent_core.policy import (
     PERMISSION_CONFIRM_EVERY,
     PERMISSION_READONLY,
@@ -179,6 +184,94 @@ class AgentCoreTests(unittest.TestCase):
         self.assertTrue(self.exec.call_tool("list_dir", {})["isError"])
         self.exec.paused = False
         self.assertFalse(self.exec.call_tool("list_dir", {})["isError"])
+
+    def test_watchdog_interval_and_half_open_timeout(self) -> None:
+        self.assertEqual(compute_watchdog_interval(5), 5.0)
+        self.assertEqual(compute_watchdog_interval(20), 10.0)
+        self.assertEqual(compute_watchdog_interval(60), 10.0)
+
+        class _FakeWs:
+            def __init__(self) -> None:
+                self.closed = False
+                self.close_calls = 0
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                self.closed = True
+                self.close_calls += 1
+
+        async def _run() -> None:
+            client = AgentBridgeClient(
+                ws_url="ws://127.0.0.1:1/agent-mcp/bridge/ws",
+                device_token="tok",
+                executor=self.exec,
+                heartbeat_interval_sec=0.05,
+                heartbeat_timeout_sec=0.12,
+                send_timeout_sec=0.2,
+            )
+            client.mark_activity(is_pong=True)
+            self.assertFalse(client.is_heartbeat_timed_out())
+
+            ws = _FakeWs()
+            session_stop = asyncio.Event()
+            reasons: list[str] = []
+
+            def on_abort(reason: str) -> None:
+                reasons.append(reason)
+                session_stop.set()
+
+            await client._watchdog_loop(ws, session_stop, on_abort)  # type: ignore[arg-type]
+            self.assertTrue(session_stop.is_set())
+            self.assertEqual(ws.close_calls, 1)
+            self.assertTrue(reasons and "timeout" in reasons[0])
+
+        asyncio.run(_run())
+
+    def test_heartbeat_cancellation_and_send_failure(self) -> None:
+        class _FakeWs:
+            def __init__(self) -> None:
+                self.closed = False
+                self.close_calls = 0
+
+            async def send_text(self, text: str) -> None:
+                raise OSError("broken pipe")
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                self.closed = True
+                self.close_calls += 1
+
+        async def _run() -> None:
+            client = AgentBridgeClient(
+                ws_url="ws://127.0.0.1:1/agent-mcp/bridge/ws",
+                device_token="tok",
+                executor=self.exec,
+                heartbeat_interval_sec=0.05,
+                heartbeat_timeout_sec=1.0,
+                send_timeout_sec=0.2,
+            )
+            ws_ok = _FakeWs()
+            stop_ok = asyncio.Event()
+            task = asyncio.create_task(client._heartbeat_loop(ws_ok, stop_ok, lambda _: None))  # type: ignore[arg-type]
+            await asyncio.sleep(0.02)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            self.assertEqual(client.metrics.reconnect_count, 0)
+
+            ws_fail = _FakeWs()
+            stop_fail = asyncio.Event()
+            reasons: list[str] = []
+            await client._heartbeat_loop(
+                ws_fail,  # type: ignore[arg-type]
+                stop_fail,
+                lambda r: (reasons.append(r), stop_fail.set()),
+            )
+            self.assertTrue(stop_fail.is_set())
+            self.assertEqual(ws_fail.close_calls, 1)
+            self.assertTrue(reasons and "broken pipe" in reasons[0])
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

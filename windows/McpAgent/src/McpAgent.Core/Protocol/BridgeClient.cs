@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
@@ -8,24 +9,105 @@ using McpAgent.Core.Metrics;
 using McpAgent.Core.Security;
 using McpAgent.Core.Tools;
 
+[assembly: InternalsVisibleTo("McpAgent.Core.Tests")]
+
 namespace McpAgent.Core.Protocol;
 
 public sealed class BridgeClient
 {
+    private static readonly TimeSpan DefaultHeartbeatTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan DefaultTlsProbeThrottle = TimeSpan.FromMinutes(10);
+
     private readonly AgentConfig _config;
     private readonly CredentialStore _credStore;
     private readonly ToolExecutor _executor;
     private readonly MetricsCollector _metrics;
+    private readonly TimeSpan _heartbeatTimeout;
+    private readonly TimeSpan _sendTimeout;
+    private readonly TimeSpan _tlsProbeThrottle;
     private CancellationTokenSource? _cts;
     private ClientWebSocket? _ws;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private long _lastRxTicks;
+    private long _lastPongTicks;
+    private long _lastTlsProbeUnixMs;
+    private int _tlsProbeInFlight;
 
     public BridgeClient(AgentConfig config, CredentialStore credStore, ToolExecutor executor, MetricsCollector metrics)
+        : this(config, credStore, executor, metrics, null, null, null)
+    {
+    }
+
+    internal BridgeClient(
+        AgentConfig config,
+        CredentialStore credStore,
+        ToolExecutor executor,
+        MetricsCollector metrics,
+        TimeSpan? heartbeatTimeout = null,
+        TimeSpan? sendTimeout = null,
+        TimeSpan? tlsProbeThrottle = null)
     {
         _config = config;
         _credStore = credStore;
         _executor = executor;
         _metrics = metrics;
+        _heartbeatTimeout = heartbeatTimeout ?? DefaultHeartbeatTimeout;
+        _sendTimeout = sendTimeout ?? DefaultSendTimeout;
+        _tlsProbeThrottle = tlsProbeThrottle ?? DefaultTlsProbeThrottle;
+    }
+
+    internal static void ApplyProxySettings(ClientWebSocket ws, bool useProxy)
+    {
+        if (!useProxy)
+            ws.Options.Proxy = null;
+    }
+
+    internal static HttpClientHandler CreateHttpHandler(bool useProxy)
+    {
+        return new HttpClientHandler
+        {
+            UseProxy = useProxy
+        };
+    }
+
+    internal static TimeSpan ComputeWatchdogInterval(TimeSpan heartbeatInterval)
+    {
+        var maxInterval = TimeSpan.FromSeconds(10);
+        if (heartbeatInterval <= TimeSpan.Zero)
+            return TimeSpan.FromMilliseconds(50);
+        return heartbeatInterval < maxInterval ? heartbeatInterval : maxInterval;
+    }
+
+    internal void MarkActivity(DateTimeOffset now, bool isPong = false)
+    {
+        var ticks = now.UtcTicks;
+        Interlocked.Exchange(ref _lastRxTicks, ticks);
+        if (isPong)
+            Interlocked.Exchange(ref _lastPongTicks, ticks);
+    }
+
+    internal bool IsHeartbeatTimedOut(DateTimeOffset now)
+    {
+        var lastActiveTicks = Math.Max(Interlocked.Read(ref _lastRxTicks), Interlocked.Read(ref _lastPongTicks));
+        if (lastActiveTicks <= 0)
+            return false;
+        return now - new DateTimeOffset(lastActiveTicks, TimeSpan.Zero) > _heartbeatTimeout;
+    }
+
+    internal bool TryBeginTlsProbe(DateTimeOffset now)
+    {
+        var lastMs = Interlocked.Read(ref _lastTlsProbeUnixMs);
+        if (lastMs > 0 && now - DateTimeOffset.FromUnixTimeMilliseconds(lastMs) < _tlsProbeThrottle)
+            return false;
+        return Interlocked.CompareExchange(ref _tlsProbeInFlight, 1, 0) == 0;
+    }
+
+    internal void EndTlsProbe(bool succeeded, DateTimeOffset now)
+    {
+        if (succeeded)
+            Interlocked.Exchange(ref _lastTlsProbeUnixMs, now.ToUnixTimeMilliseconds());
+        Interlocked.Exchange(ref _tlsProbeInFlight, 0);
     }
 
     public void Start()
@@ -45,7 +127,8 @@ public sealed class BridgeClient
 
     public async Task<(bool Ok, string Message)> PairAsync(string pairingCode)
     {
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        using var handler = CreateHttpHandler(_config.BridgeUseProxy);
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
         var body = JsonSerializer.Serialize(new
         {
             pairing_code = pairingCode.Trim(),
@@ -74,9 +157,13 @@ public sealed class BridgeClient
 
     private async Task ProbeTlsMetadataAsync(CancellationToken ct)
     {
+        if (!TryBeginTlsProbe(DateTimeOffset.UtcNow))
+            return;
+
+        bool succeeded = false;
         try
         {
-            using var handler = new HttpClientHandler();
+            using var handler = CreateHttpHandler(_config.BridgeUseProxy);
             handler.ServerCertificateCustomValidationCallback = (_, cert, _, errors) =>
             {
                 if (cert is X509Certificate2 c2)
@@ -90,10 +177,19 @@ public sealed class BridgeClient
             };
             using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
             await http.GetAsync($"{_config.PublicEndpoint.TrimEnd('/')}/{_config.PathPrefix.Trim('/')}/healthz", ct);
+            succeeded = true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Ignore shutdown cancellation during background TLS probe.
         }
         catch (Exception ex)
         {
             _metrics.TlsStatus = $"探测失败: {SecurityRedactor.Redact(ex.Message)}";
+        }
+        finally
+        {
+            EndTlsProbe(succeeded, DateTimeOffset.UtcNow);
         }
     }
 
@@ -115,16 +211,23 @@ public sealed class BridgeClient
             try
             {
                 _metrics.ConnectionState = "连接中";
-                await ProbeTlsMetadataAsync(ct);
                 using var ws = new ClientWebSocket();
                 _ws = ws;
+                ApplyProxySettings(ws, _config.BridgeUseProxy);
                 ws.Options.SetRequestHeader("Authorization", $"Bearer {cred.DeviceToken}");
-                ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(_config.HeartbeatIntervalSeconds);
+                ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(Math.Max(1, _config.HeartbeatIntervalSeconds));
 
                 await ws.ConnectAsync(new Uri(_config.BridgeWsUrl), ct);
                 attempt = 0;
                 _metrics.LastError = "";
                 _metrics.ConnectionState = _executor.Paused ? "已暂停" : "已连接";
+                MarkActivity(DateTimeOffset.UtcNow, isPong: true);
+
+                // Trigger TLS metadata probe asynchronously off the reconnect critical path (throttled to 10m).
+                _ = Task.Run(() => ProbeTlsMetadataAsync(ct), CancellationToken.None);
+
+                using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                using var hbCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
 
                 await SendJsonAsync(ws, new
                 {
@@ -132,13 +235,20 @@ public sealed class BridgeClient
                     agent_version = "1.0.0",
                     protocol_version = "2025-03-26",
                     paused = _executor.Paused
-                }, ct);
+                }, sessionCts.Token);
 
-                using var hbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var hbTask = HeartbeatLoopAsync(ws, hbCts.Token);
-                await ReceiveLoopAsync(ws, ct);
-                hbCts.Cancel();
-                await hbTask;
+                var hbTask = HeartbeatLoopAsync(ws, hbCts.Token, sessionCts);
+                var wdTask = WatchdogLoopAsync(ws, hbCts.Token, sessionCts);
+                try
+                {
+                    await ReceiveLoopAsync(ws, sessionCts.Token);
+                }
+                finally
+                {
+                    hbCts.Cancel();
+                    await AwaitBackgroundLoopQuietlyAsync(hbTask, hbCts.Token);
+                    await AwaitBackgroundLoopQuietlyAsync(wdTask, hbCts.Token);
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -163,20 +273,114 @@ public sealed class BridgeClient
         }
     }
 
-    private async Task HeartbeatLoopAsync(ClientWebSocket ws, CancellationToken ct)
+    internal static async Task AwaitBackgroundLoopQuietlyAsync(Task task, CancellationToken hbCt)
     {
-        while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
+        try
         {
-            await Task.Delay(TimeSpan.FromSeconds(_config.HeartbeatIntervalSeconds), ct);
-            if (ws.State != WebSocketState.Open) break;
-            await SendJsonAsync(ws, new { type = "bridge.ping", client_ts_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }, ct);
+            await task;
+        }
+        catch (OperationCanceledException) when (hbCt.IsCancellationRequested)
+        {
+            // Explicitly swallow cancellation raised by our own hbCts to avoid inflating ReconnectCount.
+        }
+    }
+
+    internal async Task HeartbeatLoopAsync(ClientWebSocket ws, CancellationToken hbCt, CancellationTokenSource sessionCts)
+    {
+        var interval = TimeSpan.FromSeconds(Math.Max(1, _config.HeartbeatIntervalSeconds));
+        await HeartbeatLoopCoreAsync(interval, () => ws.State == WebSocketState.Open, async sendCt =>
+        {
+            await SendJsonAsync(ws, new { type = "bridge.ping", client_ts_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }, sendCt);
             await SendJsonAsync(ws, new
             {
                 type = "bridge.status",
                 paused = _executor.Paused,
                 active_jobs = _executor.Jobs.ActiveCount,
                 queued_jobs = _executor.Jobs.QueuedCount
-            }, ct);
+            }, sendCt);
+        }, () =>
+        {
+            try { sessionCts.Cancel(); } catch { }
+            try { ws.Abort(); } catch { }
+        }, hbCt);
+    }
+
+    internal async Task HeartbeatLoopCoreAsync(
+        TimeSpan interval,
+        Func<bool> isOpen,
+        Func<CancellationToken, Task> sendHeartbeatAsync,
+        Action abortSession,
+        CancellationToken hbCt)
+    {
+        while (!hbCt.IsCancellationRequested && isOpen())
+        {
+            try
+            {
+                await Task.Delay(interval, hbCt);
+            }
+            catch (OperationCanceledException) when (hbCt.IsCancellationRequested)
+            {
+                break;
+            }
+
+            if (hbCt.IsCancellationRequested || !isOpen())
+                break;
+
+            try
+            {
+                using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(hbCt);
+                sendCts.CancelAfter(_sendTimeout);
+                await sendHeartbeatAsync(sendCts.Token);
+            }
+            catch (OperationCanceledException) when (hbCt.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _metrics.LastError = SecurityRedactor.Redact(ex.Message);
+                abortSession();
+                break;
+            }
+        }
+    }
+
+    internal async Task WatchdogLoopAsync(ClientWebSocket ws, CancellationToken hbCt, CancellationTokenSource sessionCts)
+    {
+        var interval = ComputeWatchdogInterval(TimeSpan.FromSeconds(Math.Max(1, _config.HeartbeatIntervalSeconds)));
+        await WatchdogLoopCoreAsync(interval, () => ws.State == WebSocketState.Open, () =>
+        {
+            try { sessionCts.Cancel(); } catch { }
+            try { ws.Abort(); } catch { }
+        }, hbCt);
+    }
+
+    internal async Task WatchdogLoopCoreAsync(
+        TimeSpan checkInterval,
+        Func<bool> isOpen,
+        Action abortSession,
+        CancellationToken hbCt)
+    {
+        while (!hbCt.IsCancellationRequested && isOpen())
+        {
+            try
+            {
+                await Task.Delay(checkInterval, hbCt);
+            }
+            catch (OperationCanceledException) when (hbCt.IsCancellationRequested)
+            {
+                break;
+            }
+
+            if (hbCt.IsCancellationRequested || !isOpen())
+                break;
+
+            if (IsHeartbeatTimedOut(DateTimeOffset.UtcNow))
+            {
+                _metrics.LastError = $"心跳超时 (>{_heartbeatTimeout.TotalSeconds:F1}s)，主动断开重连";
+                abortSession();
+                break;
+            }
         }
     }
 
@@ -194,6 +398,7 @@ public sealed class BridgeClient
                 ms.Write(buffer, 0, result.Count);
             } while (!result.EndOfMessage);
 
+            MarkActivity(DateTimeOffset.UtcNow, isPong: false);
             var rawBytes = ms.ToArray();
             _metrics.AddAppRx(rawBytes.Length);
             var text = Encoding.UTF8.GetString(rawBytes);
@@ -205,9 +410,11 @@ public sealed class BridgeClient
                 _metrics.GatewayVersion = gv.GetString() ?? "-";
             else if (type == "bridge.pong")
             {
-                _metrics.LastHeartbeat = DateTimeOffset.UtcNow;
+                var now = DateTimeOffset.UtcNow;
+                _metrics.LastHeartbeat = now;
+                MarkActivity(now, isPong: true);
                 if (root.TryGetProperty("client_ts_ms", out var ts))
-                    _metrics.LastRttMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ts.GetInt64();
+                    _metrics.LastRttMs = now.ToUnixTimeMilliseconds() - ts.GetInt64();
             }
             else if (type == "bridge.rpc_request")
             {

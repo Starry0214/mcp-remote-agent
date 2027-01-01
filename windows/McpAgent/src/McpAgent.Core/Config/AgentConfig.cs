@@ -24,6 +24,7 @@ public sealed class AgentConfig
     public int MaxOutputBytes { get; set; } = 1024 * 1024;
     public int MaxReadBytes { get; set; } = 1024 * 1024;
     public int HeartbeatIntervalSeconds { get; set; } = 20;
+    public bool BridgeUseProxy { get; set; } = true;
     public bool AutoStart { get; set; } = false;
     public string LogLevel { get; set; } = "INFO";
     public int LogMaxBytes { get; set; } = 10 * 1024 * 1024;
