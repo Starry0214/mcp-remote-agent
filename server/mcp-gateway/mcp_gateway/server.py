@@ -825,9 +825,11 @@ __ERROR__
                 status="disconnected",
                 detail_summary=(
                     f"Device disconnected ({session.token_prefix}, code={close_code}, "
+                    f"reason={close_reason or 'none'}, "
                     f"dur={unreg_info['connected_duration_sec']}s, "
                     f"inflight={unreg_info['inflight_at_disconnect']}, "
-                    f"grace={unreg_info['entered_grace']})"
+                    f"grace={unreg_info['entered_grace']}, "
+                    f"grace_recovered={unreg_info['grace_recovered']})"
                 ),
             )
 

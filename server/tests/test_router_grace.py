@@ -197,5 +197,61 @@ class RouterGraceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.code, -32001)
 
 
+    async def test_disconnect_device_while_in_grace_cancels_task(self) -> None:
+        router = BridgeRouter(max_concurrent=8, default_timeout_sec=5, disconnect_grace_sec=5.0)
+        ws1 = _FakeWs()
+        s1 = _make_session("dev-a", ws1)
+        await router.register_device(s1)
+
+        rpc_task = asyncio.create_task(
+            router.forward_rpc("tools/call", {"name": "pending"}, "cli", "test", "workspace-auto", timeout_sec=5)
+        )
+        await asyncio.sleep(0.03)
+        await router.unregister_device("dev-a", ws1, close_code=1006, reason="drop")  # type: ignore[arg-type]
+        self.assertEqual(s1.state, "grace")
+        grace_task = s1.grace_task
+        self.assertIsNotNone(grace_task)
+
+        ok = await router.disconnect_device("dev-a", code=4001, reason="Device revoked")
+        self.assertTrue(ok)
+        await asyncio.sleep(0.02)
+        self.assertTrue(grace_task.cancelled() or grace_task.done())
+        with self.assertRaises(GatewayError) as ctx:
+            await rpc_task
+        self.assertEqual(ctx.exception.code, -32003)
+
+    async def test_online_takeover_fails_only_old_session_gen_inflight(self) -> None:
+        router = BridgeRouter(max_concurrent=8, default_timeout_sec=5, disconnect_grace_sec=5.0)
+        ws1 = _FakeWs()
+        s1 = _make_session("dev-a", ws1)
+        await router.register_device(s1)
+
+        rpc_old = asyncio.create_task(
+            router.forward_rpc("tools/call", {"name": "old"}, "cli", "test", "workspace-auto", timeout_sec=5)
+        )
+        await asyncio.sleep(0.02)
+
+        # Register new session (gen 2) replacing online session (gen 1)
+        ws2 = _FakeWs()
+        s2 = _make_session("dev-a", ws2)
+        reg2 = await router.register_device(s2)
+        self.assertEqual(reg2["session_gen"], 2)
+
+        # Old request fails with -32001 and old ws receives close(4000)
+        with self.assertRaises(GatewayError) as ctx:
+            await rpc_old
+        self.assertEqual(ctx.exception.code, -32001)
+        self.assertEqual(ws1.close_calls[0][0], 4000)
+
+        # New session's inflight request is unaffected
+        rpc_new = asyncio.create_task(
+            router.forward_rpc("tools/call", {"name": "new"}, "cli", "test", "workspace-auto", timeout_sec=5)
+        )
+        await asyncio.sleep(0.02)
+        req_id_new = ws2.sent[0]["bridge_req_id"]
+        await router.handle_bridge_result(req_id_new, {"result": "ok-new"}, from_device_id="dev-a")
+        self.assertEqual((await rpc_new)["result"], "ok-new")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -95,12 +96,13 @@ class BridgeRouter:
     ) -> None:
         self.max_concurrent = max_concurrent
         self.default_timeout_sec = default_timeout_sec
-        self.disconnect_grace_sec = max(0.0, min(15.0, float(disconnect_grace_sec)))
+        grace = float(disconnect_grace_sec)
+        self.disconnect_grace_sec = max(0.0, min(15.0, grace)) if math.isfinite(grace) else 8.0
         self._logger = logger or logging.getLogger("mcp_gateway")
         self._lock = asyncio.Lock()
         self._sessions: Dict[str, DeviceSession] = {}
         self._active_device_id: Optional[str] = None
-        self._inflight: Dict[str, tuple[str, asyncio.Future[Dict[str, Any]]]] = {}
+        self._inflight: Dict[str, tuple[str, int, asyncio.Future[Dict[str, Any]]]] = {}
         self._gen_counter: int = 0
         self._started_at = time.time()
         self.total_requests = 0
@@ -166,13 +168,18 @@ class BridgeRouter:
             ):
                 self._active_device_id = session.device_id
 
-            inflight_for_dev = sum(1 for dev_id, _ in self._inflight.values() if dev_id == session.device_id)
+            inflight_for_dev = sum(1 for dev_id, _, _ in self._inflight.values() if dev_id == session.device_id)
 
         if old_grace_task is not None and not old_grace_task.done():
             old_grace_task.cancel()
 
         if close_old_online and old is not None and old.ws is not None:
-            await self._fail_device_inflight(old.device_id, -32001, "Device reconnected on a new session")
+            await self._fail_device_inflight(
+                old.device_id,
+                -32001,
+                "Device reconnected on a new session",
+                session_gen=old.session_gen,
+            )
             try:
                 await old.ws.close(4000, "Replaced by newer connection")
             except Exception:
@@ -220,7 +227,7 @@ class BridgeRouter:
                 }
 
             connected_duration_sec = round(max(0.0, time.time() - cur.connected_at), 3)
-            inflight_at_disconnect = sum(1 for dev_id, _ in self._inflight.values() if dev_id == device_id)
+            inflight_at_disconnect = sum(1 for dev_id, _, _ in self._inflight.values() if dev_id == device_id)
             old_session = cur
             old_grace_task = cur.grace_task
             cur.grace_task = None
@@ -242,7 +249,12 @@ class BridgeRouter:
             old_grace_task.cancel()
 
         if removed:
-            await self._fail_device_inflight(device_id, -32001, "Device disconnected before completing request")
+            await self._fail_device_inflight(
+                device_id,
+                -32001,
+                "Device disconnected before completing request",
+                session_gen=old_session.session_gen if old_session else None,
+            )
 
         self._logger.info(
             "device_unregistered device_id=%s session_gen=%d close_code=%s reason=%s "
@@ -289,7 +301,12 @@ class BridgeRouter:
                 old_session.session_gen,
                 self.disconnect_grace_sec,
             )
-            await self._fail_device_inflight(device_id, -32001, "Device disconnected before completing request")
+            await self._fail_device_inflight(
+                device_id,
+                -32001,
+                "Device disconnected before completing request",
+                session_gen=old_session.session_gen,
+            )
 
     async def disconnect_device(self, device_id: str, code: int = 4001, reason: str = "Device revoked") -> bool:
         session: Optional[DeviceSession] = None
@@ -310,12 +327,18 @@ class BridgeRouter:
             return True
         return False
 
-    async def _fail_device_inflight(self, device_id: str, code: int, message: str) -> None:
+    async def _fail_device_inflight(
+        self,
+        device_id: str,
+        code: int,
+        message: str,
+        session_gen: Optional[int] = None,
+    ) -> None:
         async with self._lock:
             to_fail = [
                 (req_id, fut)
-                for req_id, (dev_id, fut) in self._inflight.items()
-                if dev_id == device_id
+                for req_id, (dev_id, dev_gen, fut) in self._inflight.items()
+                if dev_id == device_id and (session_gen is None or dev_gen == session_gen)
             ]
             for req_id, _ in to_fail:
                 self._inflight.pop(req_id, None)
@@ -362,7 +385,7 @@ class BridgeRouter:
             entry = self._inflight.get(bridge_req_id)
             if entry is None:
                 return False
-            pinned_device_id, fut = entry
+            pinned_device_id, _, fut = entry
             if from_device_id is not None and pinned_device_id != from_device_id:
                 self._logger.warning(
                     "bridge_result_device_mismatch req_id=%s pinned=%s got=%s",
@@ -396,6 +419,7 @@ class BridgeRouter:
             raise GatewayError(-32005, "PC agent is currently paused by the user", http_status=503)
 
         pinned_device_id = session.device_id
+        pinned_session_gen = session.session_gen
         ws = session.ws
         async with self._lock:
             if len(self._inflight) >= self.max_concurrent:
@@ -404,7 +428,7 @@ class BridgeRouter:
             bridge_req_id = f"br_{uuid.uuid4().hex}"
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
-            self._inflight[bridge_req_id] = (pinned_device_id, fut)
+            self._inflight[bridge_req_id] = (pinned_device_id, pinned_session_gen, fut)
             self.total_requests += 1
 
         envelope = {

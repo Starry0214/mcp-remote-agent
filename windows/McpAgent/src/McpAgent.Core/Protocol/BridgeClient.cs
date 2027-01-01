@@ -220,8 +220,7 @@ public sealed class BridgeClient
                 continue;
             }
 
-            string? abortReason = null;
-            try
+            bool shouldReconnect = await RunSessionAttemptAsync(async (sessionCt, abortSession) =>
             {
                 _metrics.ConnectionState = "连接中";
                 using var ws = new ClientWebSocket();
@@ -239,34 +238,20 @@ public sealed class BridgeClient
                 // Trigger TLS metadata probe asynchronously off the reconnect critical path (throttled to 10m).
                 _ = Task.Run(() => ProbeTlsMetadataAsync(ct), CancellationToken.None);
 
-                using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                using var hbCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
-                int abortedFlag = 0;
-
-                void AbortSession(string reason)
-                {
-                    var sanitized = SecurityRedactor.Redact(reason);
-                    Interlocked.CompareExchange(ref abortReason, sanitized, null);
-                    if (Interlocked.Exchange(ref abortedFlag, 1) == 0)
-                    {
-                        try { sessionCts.Cancel(); } catch { }
-                        try { ws.Abort(); } catch { }
-                    }
-                }
-
+                using var hbCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCt);
                 await SendJsonAsync(ws, new
                 {
                     type = "bridge.hello",
                     agent_version = "1.0.0",
                     protocol_version = "2025-03-26",
                     paused = _executor.Paused
-                }, sessionCts.Token);
+                }, sessionCt);
 
-                var hbTask = HeartbeatLoopAsync(ws, hbCts.Token, AbortSession);
-                var wdTask = WatchdogLoopAsync(ws, hbCts.Token, AbortSession);
+                var hbTask = HeartbeatLoopAsync(ws, hbCts.Token, abortSession);
+                var wdTask = WatchdogLoopAsync(ws, hbCts.Token, abortSession);
                 try
                 {
-                    await ReceiveLoopAsync(ws, sessionCts.Token);
+                    await ReceiveLoopAsync(ws, sessionCt);
                 }
                 finally
                 {
@@ -274,16 +259,16 @@ public sealed class BridgeClient
                     await AwaitBackgroundLoopQuietlyAsync(hbTask, hbCts.Token);
                     await AwaitBackgroundLoopQuietlyAsync(wdTask, hbCts.Token);
                 }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            }, ct, () =>
             {
+                try { _ws?.Abort(); } catch { }
+            });
+
+            if (ct.IsCancellationRequested)
                 break;
-            }
-            catch (Exception ex)
+
+            if (shouldReconnect)
             {
-                _metrics.ReconnectCount++;
-                _metrics.LastError = abortReason ?? SecurityRedactor.Redact(ex.Message);
-                _metrics.ConnectionState = "重连中";
                 double baseDelay = Math.Min(60.0, Math.Pow(2, attempt));
                 double jitter = baseDelay * 0.25 * (rng.NextDouble() * 2 - 1);
                 double delay = Math.Max(1.0, baseDelay + jitter);
@@ -298,9 +283,10 @@ public sealed class BridgeClient
         }
     }
 
-    internal async Task<bool> RunSingleReconnectAttemptForTestAsync(
+    internal async Task<bool> RunSessionAttemptAsync(
         Func<CancellationToken, Action<string>, Task> sessionBodyAsync,
-        CancellationToken outerCt)
+        CancellationToken outerCt,
+        Action? onFirstAbort = null)
     {
         string? abortReason = null;
         int abortedFlag = 0;
@@ -309,10 +295,12 @@ public sealed class BridgeClient
         void AbortSession(string reason)
         {
             var sanitized = SecurityRedactor.Redact(reason);
-            Interlocked.CompareExchange(ref abortReason, sanitized, null);
+            if (Interlocked.CompareExchange(ref abortReason, sanitized, null) is null)
+                _metrics.LastError = sanitized;
             if (Interlocked.Exchange(ref abortedFlag, 1) == 0)
             {
                 try { sessionCts.Cancel(); } catch { }
+                onFirstAbort?.Invoke();
             }
         }
 

@@ -238,7 +238,7 @@ public sealed class BridgeClientResilienceTests : IDisposable
             tlsProbeThrottle: TimeSpan.FromMinutes(10));
 
         using var outerCts = new CancellationTokenSource();
-        bool triggered = await client.RunSingleReconnectAttemptForTestAsync(async (sessionCt, abortSession) =>
+        bool triggered = await client.RunSessionAttemptAsync(async (sessionCt, abortSession) =>
         {
             abortSession("心跳 pong 超时 (61.2s > 60.0s)");
             // Secondary abort attempt must NOT overwrite the first reason.

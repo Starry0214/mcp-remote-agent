@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,7 +70,8 @@ class GatewayConfig:
             self.db_path = str(Path(self.data_dir) / "gateway.db")
         if not self.secret_key_path:
             self.secret_key_path = str(Path(self.data_dir) / "hmac.key")
-        self.disconnect_grace_sec = max(0.0, min(15.0, float(self.disconnect_grace_sec)))
+        grace = float(self.disconnect_grace_sec)
+        self.disconnect_grace_sec = max(0.0, min(15.0, grace)) if math.isfinite(grace) else 8.0
 
     @property
     def public_mcp_url(self) -> str:
