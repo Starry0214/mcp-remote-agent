@@ -7,6 +7,8 @@ and minimized audit metadata (never full commands, outputs, or file contents).
 from __future__ import annotations
 
 import os
+import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -25,6 +27,26 @@ from .security import (
     verify_secret,
 )
 
+DEFAULT_OWNER_ID = "default"
+_OWNER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def normalize_owner_id(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9._-]+", "-", (raw or "").strip().lower()).strip("-._")
+    if not slug or not _OWNER_ID_RE.match(slug):
+        return f"own_{uuid.uuid4().hex[:8]}"
+    return slug[:64]
+
+
+def _read_password_file(path: str) -> str:
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
 
 def _now_ts() -> int:
     return int(time.time())
@@ -38,12 +60,21 @@ class AuthPrincipal:
     scope: str
     token_prefix: str
     expires_at: int
+    owner_id: str = DEFAULT_OWNER_ID
 
 
 class GatewayStore:
-    def __init__(self, db_path: str, secret_key: bytes) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        secret_key: bytes,
+        default_owner_password_file: str = "",
+        default_owner_password: str = "",
+    ) -> None:
         self.db_path = db_path
         self.secret_key = secret_key
+        self._default_owner_password_file = default_owner_password_file
+        self._default_owner_password = (default_owner_password or "").strip()
         self._lock = threading.RLock()
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
@@ -59,11 +90,42 @@ class GatewayStore:
         with self._lock:
             self._conn.close()
 
+    def _ensure_column_locked(self, table: str, column: str, coldef: str) -> None:
+        cols = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coldef}")
+
+    def _table_exists_locked(self, table: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+            (table,),
+        ).fetchone()
+        return row is not None
+
+    def _seed_default_owner_password(self) -> str:
+        if self._default_owner_password:
+            return self._default_owner_password
+        pw = _read_password_file(self._default_owner_password_file)
+        if pw:
+            return pw
+        sibling = str(Path(self.db_path).parent / "oauth-approval-password.txt")
+        pw = _read_password_file(sibling)
+        if pw:
+            return pw
+        return os.environ.get("MCP_GATEWAY_OAUTH_PASSWORD", "").strip()
+
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(
                 """
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS owners (
+                    owner_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    revoked_at INTEGER
+                );
                 CREATE TABLE IF NOT EXISTS devices (
                     device_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -74,7 +136,8 @@ class GatewayStore:
                     revoked_at INTEGER,
                     last_seen_at INTEGER,
                     agent_version TEXT,
-                    protocol_version TEXT
+                    protocol_version TEXT,
+                    owner_id TEXT NOT NULL DEFAULT 'default'
                 );
                 CREATE TABLE IF NOT EXISTS clients (
                     client_id TEXT PRIMARY KEY,
@@ -85,7 +148,8 @@ class GatewayStore:
                     created_at INTEGER NOT NULL,
                     expires_at INTEGER NOT NULL,
                     revoked_at INTEGER,
-                    last_seen_at INTEGER
+                    last_seen_at INTEGER,
+                    owner_id TEXT NOT NULL DEFAULT 'default'
                 );
                 CREATE TABLE IF NOT EXISTS pairing_codes (
                     code_id TEXT PRIMARY KEY,
@@ -95,7 +159,8 @@ class GatewayStore:
                     created_at INTEGER NOT NULL,
                     expires_at INTEGER NOT NULL,
                     used_at INTEGER,
-                    used_by_device_id TEXT
+                    used_by_device_id TEXT,
+                    owner_id TEXT NOT NULL DEFAULT 'default'
                 );
                 CREATE TABLE IF NOT EXISTS audit_meta (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,10 +179,194 @@ class GatewayStore:
                 );
                 """
             )
+            # Idempotent migration for existing databases without owner_id
+            for tbl in ("devices", "clients", "pairing_codes"):
+                self._ensure_column_locked(tbl, "owner_id", f"TEXT NOT NULL DEFAULT '{DEFAULT_OWNER_ID}'")
+                self._conn.execute(
+                    f"UPDATE {tbl} SET owner_id = ? WHERE owner_id IS NULL OR owner_id = ''",
+                    (DEFAULT_OWNER_ID,),
+                )
+            for otbl in ("oauth_codes", "oauth_access_tokens", "oauth_refresh_tokens"):
+                if self._table_exists_locked(otbl):
+                    self._ensure_column_locked(otbl, "owner_id", f"TEXT NOT NULL DEFAULT '{DEFAULT_OWNER_ID}'")
+                    self._conn.execute(
+                        f"UPDATE {otbl} SET owner_id = ? WHERE owner_id IS NULL OR owner_id = ''",
+                        (DEFAULT_OWNER_ID,),
+                    )
+
+            # Ensure default owner 'default' exists and seed password_hash if empty
+            now = _now_ts()
+            row = self._conn.execute(
+                "SELECT owner_id, password_hash FROM owners WHERE owner_id = ?",
+                (DEFAULT_OWNER_ID,),
+            ).fetchone()
+            seed_pw = self._seed_default_owner_password()
+            if row is None:
+                pw_hash = hash_secret(self.secret_key, seed_pw) if seed_pw else ""
+                self._conn.execute(
+                    "INSERT INTO owners (owner_id, name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                    (DEFAULT_OWNER_ID, DEFAULT_OWNER_ID, pw_hash, now),
+                )
+            elif not row["password_hash"] and seed_pw:
+                pw_hash = hash_secret(self.secret_key, seed_pw)
+                self._conn.execute(
+                    "UPDATE owners SET password_hash = ? WHERE owner_id = ?",
+                    (pw_hash, DEFAULT_OWNER_ID),
+                )
             self._conn.commit()
 
+    # ---- Owners ----
+    def create_owner(
+        self,
+        name: str,
+        owner_id: Optional[str] = None,
+        password: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clean_name = (name or "").strip()[:128]
+        if not clean_name:
+            raise ValueError("Owner name must not be empty")
+        oid = owner_id.strip().lower() if owner_id else normalize_owner_id(clean_name)
+        if not _OWNER_ID_RE.match(oid):
+            raise ValueError(f"Invalid owner_id: {oid!r} (use lowercase letters, digits, '.', '_', '-')")
+        plain_pw = (password if password is not None else secrets.token_urlsafe(24)).strip()
+        if not plain_pw:
+            raise ValueError("Owner password must not be empty")
+        pw_hash = hash_secret(self.secret_key, plain_pw)
+        now = _now_ts()
+        with self._lock:
+            exists = self._conn.execute("SELECT 1 FROM owners WHERE owner_id = ?", (oid,)).fetchone()
+            if exists is not None:
+                raise ValueError(f"Owner '{oid}' already exists")
+            self._conn.execute(
+                "INSERT INTO owners (owner_id, name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                (oid, clean_name, pw_hash, now),
+            )
+            self._conn.commit()
+        self.record_audit(
+            level="INFO",
+            category="owner",
+            actor_type="owner",
+            actor_id=oid,
+            status="created",
+            detail_summary=f"Created owner {oid} ({clean_name[:64]})",
+        )
+        return {
+            "owner_id": oid,
+            "name": clean_name,
+            "password": plain_pw,
+            "created_at": now,
+        }
+
+    def get_owner(self, owner_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT owner_id, name, created_at, revoked_at,
+                       CASE WHEN password_hash != '' THEN 1 ELSE 0 END AS has_password
+                FROM owners WHERE owner_id = ?
+                """,
+                (owner_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            out = dict(row)
+            out["has_password"] = bool(out["has_password"])
+            return out
+
+    def list_owners(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT owner_id, name, created_at, revoked_at,
+                       CASE WHEN password_hash != '' THEN 1 ELSE 0 END AS has_password
+                FROM owners ORDER BY created_at ASC, owner_id ASC
+                """
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["has_password"] = bool(d["has_password"])
+                out.append(d)
+            return out
+
+    def rotate_owner_password(self, owner_id: str, new_password: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        plain_pw = (new_password if new_password is not None else secrets.token_urlsafe(24)).strip()
+        if not plain_pw:
+            raise ValueError("Owner password must not be empty")
+        pw_hash = hash_secret(self.secret_key, plain_pw)
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE owners SET password_hash = ? WHERE owner_id = ? AND revoked_at IS NULL",
+                (pw_hash, owner_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        self.record_audit(
+            level="WARN",
+            category="owner",
+            actor_type="owner",
+            actor_id=owner_id,
+            status="password_rotated",
+            detail_summary=f"Rotated approval password for owner {owner_id}",
+        )
+        return {"owner_id": owner_id, "password": plain_pw}
+
+    def revoke_owner(self, owner_id: str) -> bool:
+        now = _now_ts()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE owners SET revoked_at = ? WHERE owner_id = ? AND revoked_at IS NULL",
+                (now, owner_id),
+            )
+            self._conn.commit()
+            changed = cur.rowcount > 0
+        if changed:
+            self.record_audit(
+                level="WARN",
+                category="owner",
+                actor_type="owner",
+                actor_id=owner_id,
+                status="revoked",
+                detail_summary=f"Revoked owner {owner_id}",
+            )
+        return changed
+
+    def _require_active_owner_locked(self, owner_id: str) -> str:
+        oid = (owner_id or "").strip()
+        if not oid:
+            raise ValueError("owner_id is required")
+        row = self._conn.execute(
+            "SELECT owner_id, revoked_at FROM owners WHERE owner_id = ?",
+            (oid,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Unknown owner: {oid}")
+        if row["revoked_at"] is not None:
+            raise ValueError(f"Owner '{oid}' is revoked")
+        return oid
+
+    def verify_owner_password(self, password: str) -> Optional[Dict[str, Any]]:
+        clean = (password or "").strip()
+        if not clean:
+            return None
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT owner_id, name, password_hash FROM owners WHERE revoked_at IS NULL AND password_hash != ''"
+            ).fetchall()
+        matched: Optional[Dict[str, Any]] = None
+        for row in rows:
+            if verify_secret(self.secret_key, clean, row["password_hash"]) and matched is None:
+                matched = {"owner_id": row["owner_id"], "name": row["name"]}
+        return matched
+
     # ---- Pairing Codes ----
-    def create_pairing_code(self, label: str = "windows-pc", ttl_sec: int = 600) -> Dict[str, Any]:
+    def create_pairing_code(
+        self,
+        label: str = "windows-pc",
+        ttl_sec: int = 600,
+        owner_id: str = DEFAULT_OWNER_ID,
+    ) -> Dict[str, Any]:
         code = generate_pairing_code()
         norm = normalize_pairing_code(code)
         now = _now_ts()
@@ -126,25 +375,27 @@ class GatewayStore:
         prefix = code[:4] + "-****"
         expires_at = now + max(60, ttl_sec)
         with self._lock:
+            oid = self._require_active_owner_locked(owner_id)
             self._conn.execute(
                 """
-                INSERT INTO pairing_codes (code_id, code_hash, code_prefix, label, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO pairing_codes (code_id, code_hash, code_prefix, label, created_at, expires_at, owner_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (code_id, code_hash, prefix, label[:128], now, expires_at),
+                (code_id, code_hash, prefix, label[:128], now, expires_at, oid),
             )
             self._conn.commit()
         self.record_audit(
             level="INFO",
             category="pairing",
             status="created",
-            detail_summary=f"Created pairing code {prefix} for {label[:64]}",
+            detail_summary=f"Created pairing code {prefix} for {label[:64]} owner={oid}",
         )
         return {
             "code_id": code_id,
             "pairing_code": code,
             "code_prefix": prefix,
             "label": label[:128],
+            "owner_id": oid,
             "created_at": now,
             "expires_at": expires_at,
         }
@@ -180,6 +431,20 @@ class GatewayStore:
                 )
                 return None
 
+            oid = matched["owner_id"] or DEFAULT_OWNER_ID
+            owner_row = self._conn.execute(
+                "SELECT revoked_at FROM owners WHERE owner_id = ?",
+                (oid,),
+            ).fetchone()
+            if owner_row is None or owner_row["revoked_at"] is not None:
+                self.record_audit(
+                    level="WARN",
+                    category="pairing",
+                    status="rejected",
+                    detail_summary=f"Pairing code rejected: owner {oid} missing or revoked",
+                )
+                return None
+
             device_id = f"dev_{uuid.uuid4().hex[:16]}"
             token, token_prefix = generate_device_token()
             token_hash = hash_secret(self.secret_key, token)
@@ -193,8 +458,8 @@ class GatewayStore:
                 """
                 INSERT INTO devices (
                     device_id, name, token_hash, token_prefix,
-                    created_at, expires_at, last_seen_at, agent_version, protocol_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, expires_at, last_seen_at, agent_version, protocol_version, owner_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     device_id,
@@ -206,6 +471,7 @@ class GatewayStore:
                     now,
                     agent_version[:64],
                     protocol_version[:32],
+                    oid,
                 ),
             )
             self._conn.commit()
@@ -216,13 +482,14 @@ class GatewayStore:
             actor_type="device",
             actor_id=device_id,
             status="paired",
-            detail_summary=f"Paired device {device_name[:64]} ({token_prefix})",
+            detail_summary=f"Paired device {device_name[:64]} owner={oid} ({token_prefix})",
         )
         return {
             "device_id": device_id,
             "device_name": (device_name or matched["label"] or "windows-pc")[:128],
             "device_token": token,
             "token_prefix": token_prefix,
+            "owner_id": oid,
             "created_at": now,
             "expires_at": expires_at,
         }
@@ -234,7 +501,12 @@ class GatewayStore:
         now = _now_ts()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM devices WHERE revoked_at IS NULL AND expires_at >= ?",
+                """
+                SELECT d.*
+                FROM devices d
+                JOIN owners o ON o.owner_id = d.owner_id
+                WHERE d.revoked_at IS NULL AND d.expires_at >= ? AND o.revoked_at IS NULL
+                """,
                 (now,),
             ).fetchall()
             for row in rows:
@@ -251,6 +523,7 @@ class GatewayStore:
                         scope="device",
                         token_prefix=row["token_prefix"],
                         expires_at=row["expires_at"],
+                        owner_id=row["owner_id"] or DEFAULT_OWNER_ID,
                     )
         return None
 
@@ -279,7 +552,7 @@ class GatewayStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT device_id, name, token_prefix, created_at, expires_at,
+                SELECT device_id, owner_id, name, token_prefix, created_at, expires_at,
                        revoked_at, last_seen_at, agent_version, protocol_version
                 FROM devices ORDER BY created_at DESC
                 """
@@ -307,7 +580,13 @@ class GatewayStore:
         return changed
 
     # ---- Client Auth & Lifecycle ----
-    def create_client(self, name: str, scope: str = "workspace-auto", ttl_days: int = 90) -> Dict[str, Any]:
+    def create_client(
+        self,
+        name: str,
+        scope: str = "workspace-auto",
+        ttl_days: int = 90,
+        owner_id: str = DEFAULT_OWNER_ID,
+    ) -> Dict[str, Any]:
         now = _now_ts()
         client_id = f"cli_{uuid.uuid4().hex[:16]}"
         token, token_prefix = generate_client_token()
@@ -315,14 +594,15 @@ class GatewayStore:
         expires_at = now + max(1, ttl_days) * 86400
         clean_name = (name or "mcp-client")[:128]
         with self._lock:
+            oid = self._require_active_owner_locked(owner_id)
             self._conn.execute(
                 """
                 INSERT INTO clients (
                     client_id, name, token_hash, token_prefix, scope,
-                    created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    created_at, expires_at, owner_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (client_id, clean_name, token_hash, token_prefix, scope[:64], now, expires_at),
+                (client_id, clean_name, token_hash, token_prefix, scope[:64], now, expires_at, oid),
             )
             self._conn.commit()
         self.record_audit(
@@ -331,7 +611,7 @@ class GatewayStore:
             actor_type="client",
             actor_id=client_id,
             status="created",
-            detail_summary=f"Created client {clean_name} ({token_prefix})",
+            detail_summary=f"Created client {clean_name} owner={oid} ({token_prefix})",
         )
         return {
             "client_id": client_id,
@@ -339,6 +619,7 @@ class GatewayStore:
             "client_token": token,
             "token_prefix": token_prefix,
             "scope": scope[:64],
+            "owner_id": oid,
             "created_at": now,
             "expires_at": expires_at,
         }
@@ -349,7 +630,12 @@ class GatewayStore:
         now = _now_ts()
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM clients WHERE revoked_at IS NULL AND expires_at >= ?",
+                """
+                SELECT c.*
+                FROM clients c
+                JOIN owners o ON o.owner_id = c.owner_id
+                WHERE c.revoked_at IS NULL AND c.expires_at >= ? AND o.revoked_at IS NULL
+                """,
                 (now,),
             ).fetchall()
             for row in rows:
@@ -366,6 +652,7 @@ class GatewayStore:
                         scope=row["scope"],
                         token_prefix=row["token_prefix"],
                         expires_at=row["expires_at"],
+                        owner_id=row["owner_id"] or DEFAULT_OWNER_ID,
                     )
         return None
 
@@ -373,7 +660,7 @@ class GatewayStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT client_id, name, token_prefix, scope, created_at, expires_at,
+                SELECT client_id, owner_id, name, token_prefix, scope, created_at, expires_at,
                        revoked_at, last_seen_at
                 FROM clients ORDER BY created_at DESC
                 """

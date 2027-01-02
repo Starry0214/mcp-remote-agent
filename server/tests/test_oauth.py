@@ -314,7 +314,7 @@ class OAuthGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_extra_public_base_by_host(self) -> None:
         env_key = "MCP_GATEWAY_OAUTH_EXTRA_BASES"
         old = os.environ.get(env_key)
-        os.environ[env_key] = "https://your-filebox.example.com/agent-mcp"
+        os.environ[env_key] = "https://alt-gateway.example.com/agent-mcp"
         svc = None
         try:
             svc = OAuthService(
@@ -322,22 +322,22 @@ class OAuthGatewayTests(unittest.IsolatedAsyncioTestCase):
                 "http://127.0.0.1", "/agent-mcp",
                 str(Path(self.cfg.data_dir) / "oauth-approval-password.txt"),
             )
-            base = svc.base_for_host("your-filebox.example.com")
-            self.assertEqual(base, "https://your-filebox.example.com/agent-mcp")
+            base = svc.base_for_host("alt-gateway.example.com")
+            self.assertEqual(base, "https://alt-gateway.example.com/agent-mcp")
             self.assertEqual(svc.base_for_host("unknown.example"), svc.public_base)
             prm = svc.protected_resource_metadata(base)
-            self.assertEqual(prm["resource"], "https://your-filebox.example.com/agent-mcp/mcp")
-            self.assertEqual(prm["authorization_servers"], ["https://your-filebox.example.com/agent-mcp"])
+            self.assertEqual(prm["resource"], "https://alt-gateway.example.com/agent-mcp/mcp")
+            self.assertEqual(prm["authorization_servers"], ["https://alt-gateway.example.com/agent-mcp"])
             meta = svc.as_metadata(base)
-            self.assertEqual(meta["issuer"], "https://your-filebox.example.com/agent-mcp")
-            self.assertEqual(meta["registration_endpoint"], "https://your-filebox.example.com/agent-mcp/oauth/register")
-            self.assertEqual(svc.resource_metadata_url_for(base), "https://your-filebox.example.com/.well-known/oauth-protected-resource/agent-mcp/mcp")
+            self.assertEqual(meta["issuer"], "https://alt-gateway.example.com/agent-mcp")
+            self.assertEqual(meta["registration_endpoint"], "https://alt-gateway.example.com/agent-mcp/oauth/register")
+            self.assertEqual(svc.resource_metadata_url_for(base), "https://alt-gateway.example.com/.well-known/oauth-protected-resource/agent-mcp/mcp")
             reg = svc.register_client({"client_name": "alt-host", "redirect_uris": [REDIRECT_URI], "token_endpoint_auth_method": "none"})
             params = {"client_id": reg["client_id"], "redirect_uri": REDIRECT_URI, "response_type": "code",
                       "code_challenge": "a" * 43, "code_challenge_method": "S256",
-                      "resource": "https://your-filebox.example.com/agent-mcp/mcp"}
+                      "resource": "https://alt-gateway.example.com/agent-mcp/mcp"}
             rec = svc.prepare_authorize(params, base)
-            self.assertEqual(rec["resource"], "https://your-filebox.example.com/agent-mcp/mcp")
+            self.assertEqual(rec["resource"], "https://alt-gateway.example.com/agent-mcp/mcp")
             bad = dict(params, resource="https://your-gateway.example.com/agent-mcp/mcp")
             with self.assertRaises(AuthorizeError):
                 svc.prepare_authorize(bad, base)

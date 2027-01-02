@@ -27,8 +27,8 @@ import time
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote_plus, urlencode, urlsplit, urlunsplit
 
-from .security import hash_secret, mask_token
-from .store import AuthPrincipal
+from .security import hash_secret, mask_token, verify_secret
+from .store import AuthPrincipal, DEFAULT_OWNER_ID
 
 SCOPE = "mcp"
 MCP_CLIENT_SCOPE = "workspace-auto"
@@ -117,10 +117,22 @@ class OAuthService:
             self._conn.close()
             raise
 
+    def _ensure_column_locked(self, table: str, column: str, coldef: str) -> None:
+        cols = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {coldef}")
+
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS owners (
+                    owner_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    revoked_at INTEGER
+                );
                 CREATE TABLE IF NOT EXISTS oauth_clients (
                     client_id TEXT PRIMARY KEY,
                     client_name TEXT NOT NULL,
@@ -138,7 +150,8 @@ class OAuthService:
                     scope TEXT NOT NULL,
                     resource TEXT NOT NULL,
                     expires_at INTEGER NOT NULL,
-                    used_at INTEGER
+                    used_at INTEGER,
+                    owner_id TEXT NOT NULL DEFAULT 'default'
                 );
                 CREATE TABLE IF NOT EXISTS oauth_access_tokens (
                     token_hash TEXT PRIMARY KEY,
@@ -148,7 +161,8 @@ class OAuthService:
                     token_prefix TEXT NOT NULL,
                     issued_at INTEGER NOT NULL,
                     expires_at INTEGER NOT NULL,
-                    revoked_at INTEGER
+                    revoked_at INTEGER,
+                    owner_id TEXT NOT NULL DEFAULT 'default'
                 );
                 CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
                     token_hash TEXT PRIMARY KEY,
@@ -158,10 +172,34 @@ class OAuthService:
                     issued_at INTEGER NOT NULL,
                     expires_at INTEGER NOT NULL,
                     revoked_at INTEGER,
-                    rotated_at INTEGER
+                    rotated_at INTEGER,
+                    owner_id TEXT NOT NULL DEFAULT 'default'
                 );
                 """
             )
+            for tbl in ("oauth_codes", "oauth_access_tokens", "oauth_refresh_tokens"):
+                self._ensure_column_locked(tbl, "owner_id", f"TEXT NOT NULL DEFAULT '{DEFAULT_OWNER_ID}'")
+                self._conn.execute(
+                    f"UPDATE {tbl} SET owner_id = ? WHERE owner_id IS NULL OR owner_id = ''",
+                    (DEFAULT_OWNER_ID,),
+                )
+            now = self._now()
+            row = self._conn.execute(
+                "SELECT owner_id, password_hash FROM owners WHERE owner_id = ?",
+                (DEFAULT_OWNER_ID,),
+            ).fetchone()
+            seed_pw = self._current_password()
+            if row is None:
+                pw_hash = self._hash(seed_pw) if seed_pw else ""
+                self._conn.execute(
+                    "INSERT INTO owners (owner_id, name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                    (DEFAULT_OWNER_ID, DEFAULT_OWNER_ID, pw_hash, now),
+                )
+            elif not row["password_hash"] and seed_pw:
+                self._conn.execute(
+                    "UPDATE owners SET password_hash = ? WHERE owner_id = ?",
+                    (self._hash(seed_pw), DEFAULT_OWNER_ID),
+                )
             self._conn.commit()
 
     def close(self) -> None:
@@ -380,6 +418,49 @@ class OAuthService:
                 pass
         return self.password or ""
 
+    def _match_owner_password_locked(self, password: str) -> tuple[bool, Optional[str]]:
+        """Verify password against active owners' HMAC hashes (constant-time).
+
+        Returns (any_password_configured, matched_owner_id).
+        """
+        rows = self._conn.execute(
+            "SELECT owner_id, password_hash FROM owners WHERE revoked_at IS NULL AND password_hash != ''"
+        ).fetchall()
+        if not rows:
+            seed_pw = self._current_password()
+            if seed_pw:
+                pw_hash = self._hash(seed_pw)
+                now = self._now()
+                existing = self._conn.execute(
+                    "SELECT owner_id, revoked_at FROM owners WHERE owner_id = ?",
+                    (DEFAULT_OWNER_ID,),
+                ).fetchone()
+                if existing is None:
+                    self._conn.execute(
+                        "INSERT INTO owners (owner_id, name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                        (DEFAULT_OWNER_ID, DEFAULT_OWNER_ID, pw_hash, now),
+                    )
+                    self._conn.commit()
+                elif existing["revoked_at"] is None:
+                    self._conn.execute(
+                        "UPDATE owners SET password_hash = ? WHERE owner_id = ?",
+                        (pw_hash, DEFAULT_OWNER_ID),
+                    )
+                    self._conn.commit()
+                rows = self._conn.execute(
+                    "SELECT owner_id, password_hash FROM owners WHERE revoked_at IS NULL AND password_hash != ''"
+                ).fetchall()
+        if not rows:
+            return False, None
+        clean = (password or "").strip()
+        if not clean:
+            return True, None
+        matched_owner: Optional[str] = None
+        for row in rows:
+            if verify_secret(self.secret_key, clean, row["password_hash"]) and matched_owner is None:
+                matched_owner = row["owner_id"]
+        return True, matched_owner
+
     def decide_pending(self, request_id: str, password: str, decision: str):
         with self._lock:
             now = self._now()
@@ -391,24 +472,25 @@ class OAuthService:
             if decision != "approve":
                 self._pending.pop(request_id, None)
                 return "deny", dict(rec)
-            expected = self._current_password()
-            if not expected:
-                raise AuthorizeError("server_error", "OAuth 审批口令尚未配置（服务器缺少 oauth-approval-password.txt）")
-            if not hmac.compare_digest((password or "").strip(), expected):
+            configured, owner_id = self._match_owner_password_locked(password)
+            if not configured:
+                raise AuthorizeError("server_error", "OAuth 审批口令尚未配置（请先为 owner 配置口令）")
+            if not owner_id:
                 return "bad_password", dict(rec)
             self._pending.pop(request_id, None)
             code = "mcp_oac_" + secrets.token_urlsafe(32)
             self._conn.execute(
                 """
-                INSERT INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, scope, resource, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, scope, resource, expires_at, owner_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (self._hash(code), rec["client_id"], rec["redirect_uri"], rec["code_challenge"],
-                 rec.get("scope") or self.scope, rec.get("resource") or self.resource, now + self.code_ttl),
+                 rec.get("scope") or self.scope, rec.get("resource") or self.resource, now + self.code_ttl, owner_id),
             )
             self._conn.commit()
             out = dict(rec)
             out["code"] = code
+            out["owner_id"] = owner_id
             return "approve", out
 
     # ---- token endpoint -------------------------------------------------
@@ -438,25 +520,26 @@ class OAuthService:
                 raise OAuthError(401, "invalid_client", "client authentication failed")
         return client
 
-    def _issue_tokens(self, client_id: str, scope: str, resource: str) -> Dict[str, Any]:
+    def _issue_tokens(self, client_id: str, scope: str, resource: str, owner_id: str = DEFAULT_OWNER_ID) -> Dict[str, Any]:
         now = self._now()
+        oid = owner_id or DEFAULT_OWNER_ID
         access_token = "mcp_oat_" + secrets.token_urlsafe(32)
         refresh_token = "mcp_ort_" + secrets.token_urlsafe(32)
         with self._lock:
             self._purge_locked(now)
             self._conn.execute(
                 """
-                INSERT INTO oauth_access_tokens (token_hash, client_id, scope, resource, token_prefix, issued_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO oauth_access_tokens (token_hash, client_id, scope, resource, token_prefix, issued_at, expires_at, owner_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (self._hash(access_token), client_id, scope, resource, mask_token(access_token), now, now + self.access_ttl),
+                (self._hash(access_token), client_id, scope, resource, mask_token(access_token), now, now + self.access_ttl, oid),
             )
             self._conn.execute(
                 """
-                INSERT INTO oauth_refresh_tokens (token_hash, client_id, scope, resource, issued_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO oauth_refresh_tokens (token_hash, client_id, scope, resource, issued_at, expires_at, owner_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (self._hash(refresh_token), client_id, scope, resource, now, now + self.refresh_ttl),
+                (self._hash(refresh_token), client_id, scope, resource, now, now + self.refresh_ttl, oid),
             )
             self._conn.commit()
         return {
@@ -506,7 +589,8 @@ class OAuthService:
                 self._conn.commit()
                 scope = row["scope"] or self.scope
                 resource = row["resource"] or self.resource
-            return self._issue_tokens(client["client_id"], scope, resource)
+                owner_id = row["owner_id"] or DEFAULT_OWNER_ID
+            return self._issue_tokens(client["client_id"], scope, resource, owner_id=owner_id)
         if grant_type == "refresh_token":
             client = self._auth_client(form, headers)
             refresh_token = form.get("refresh_token") or ""
@@ -527,10 +611,17 @@ class OAuthService:
                 )
                 if cur.rowcount != 1:
                     raise OAuthError(400, "invalid_grant", "invalid or expired refresh_token")
+                owner_id = row["owner_id"] or DEFAULT_OWNER_ID
+                orow = self._conn.execute(
+                    "SELECT revoked_at FROM owners WHERE owner_id = ?",
+                    (owner_id,),
+                ).fetchone()
+                if orow is None or orow["revoked_at"] is not None:
+                    raise OAuthError(400, "invalid_grant", "owner has been revoked")
                 self._conn.commit()
                 scope = row["scope"] or self.scope
                 resource = row["resource"] or self.resource
-            return self._issue_tokens(client["client_id"], scope, resource)
+            return self._issue_tokens(client["client_id"], scope, resource, owner_id=owner_id)
         raise OAuthError(400, "unsupported_grant_type", "only authorization_code and refresh_token are supported")
 
     def revoke(self, token: str) -> None:
@@ -559,10 +650,11 @@ class OAuthService:
             self._purge_locked(now)
             row = self._conn.execute(
                 """
-                SELECT t.token_prefix, t.scope, t.expires_at, t.client_id, c.client_name
+                SELECT t.token_prefix, t.scope, t.expires_at, t.client_id, t.owner_id, c.client_name
                 FROM oauth_access_tokens t
                 JOIN oauth_clients c ON c.client_id = t.client_id
-                WHERE t.token_hash = ? AND t.revoked_at IS NULL AND t.expires_at > ?
+                JOIN owners o ON o.owner_id = t.owner_id
+                WHERE t.token_hash = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND o.revoked_at IS NULL
                 """,
                 (token_hash, now),
             ).fetchone()
@@ -577,4 +669,5 @@ class OAuthService:
             scope=MCP_CLIENT_SCOPE,
             token_prefix=row["token_prefix"],
             expires_at=int(row["expires_at"]),
+            owner_id=row["owner_id"] or DEFAULT_OWNER_ID,
         )

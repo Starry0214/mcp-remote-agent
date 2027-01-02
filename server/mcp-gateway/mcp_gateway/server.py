@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ from . import (
     SUPPORTED_PROTOCOL_VERSIONS,
     __version__,
 )
+from .admin import AdminService
 from .config import GatewayConfig
 from .oauth import AuthorizeError, OAuthError, OAuthService, append_query, html_escape
 from .router import BridgeRouter, DeviceSession, GatewayError, RateLimiter
@@ -69,6 +71,49 @@ def _jsonrpc_result(req_id: Any, result: Any) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
+def _tool_text_result(text: str, is_error: bool = False) -> Dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+    }
+
+
+_VIRTUAL_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "list_desktops",
+        "description": "列出当前账号下已配对且未吊销的 Windows 桌面端设备，返回 device_id、名称、在线状态及当前会话是否已选中。即使没有在线桌面端也可调用。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "use_desktop",
+        "description": "将当前 MCP 会话的目标桌面端切换到指定在线设备的 device_id；传入 auto 可恢复按最近连接自动选择。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device_id": {
+                    "type": "string",
+                    "description": "目标桌面端 device_id；传 auto 恢复自动选择",
+                }
+            },
+            "required": ["device_id"],
+        },
+    },
+]
+_VIRTUAL_TOOL_NAMES = {tool["name"] for tool in _VIRTUAL_TOOLS}
+
+
+def _merge_virtual_tools(tools: List[Any]) -> List[Any]:
+    merged: List[Any] = [
+        item for item in tools
+        if not (isinstance(item, dict) and item.get("name") in _VIRTUAL_TOOL_NAMES)
+    ]
+    merged.extend(copy.deepcopy(_VIRTUAL_TOOLS))
+    return merged
+
+
 def _http_status_text(code: int) -> str:
     return {
         200: "OK",
@@ -96,13 +141,17 @@ class GatewayServer:
         self.cfg = cfg
         self.logger = _setup_logging(cfg)
         secret_key = load_or_create_secret(cfg.secret_key_path)
-        if store is not None:
-            self.store = store
-        else:
-            self.store = GatewayStore(cfg.db_path, secret_key)
         password_file = os.environ.get("MCP_GATEWAY_OAUTH_PASSWORD_FILE", "").strip()
         if not password_file:
             password_file = str(Path(cfg.data_dir) / "oauth-approval-password.txt")
+        if store is not None:
+            self.store = store
+        else:
+            self.store = GatewayStore(
+                cfg.db_path,
+                secret_key,
+                default_owner_password_file=password_file,
+            )
         self.oauth = OAuthService(
             db_path=cfg.db_path,
             secret_key=secret_key,
@@ -114,7 +163,6 @@ class GatewayServer:
             max_concurrent=cfg.max_concurrent_requests,
             default_timeout_sec=cfg.request_timeout_sec,
             disconnect_grace_sec=cfg.disconnect_grace_sec,
-            logger=self.logger,
         )
         self.mcp_limiter = RateLimiter(cfg.rate_limit_rpm, cfg.rate_limit_burst)
         self.pair_limiter = RateLimiter(cfg.pair_rate_limit_rpm, max(3, cfg.pair_rate_limit_rpm))
@@ -122,6 +170,22 @@ class GatewayServer:
         self._server: Optional[asyncio.AbstractServer] = None
         self._revoked_sessions: set[str] = set()
         self._mcp_sessions: Dict[str, Dict[str, Any]] = {}
+        self._tool_names_cache: Dict[str, Tuple[List[str], float]] = {}
+        admin_password_file = os.environ.get("MCP_GATEWAY_ADMIN_PASSWORD_FILE", "").strip()
+        if not admin_password_file:
+            admin_password_file = str(Path(cfg.data_dir) / "admin-password.txt")
+        admin_totp_file = os.environ.get("MCP_GATEWAY_ADMIN_TOTP_FILE", "").strip()
+        if not admin_totp_file:
+            admin_totp_file = str(Path(cfg.data_dir) / "admin-totp.secret")
+        self.admin = AdminService(
+            cfg=cfg,
+            store=self.store,
+            router=self.router,
+            mcp_sessions=self._mcp_sessions,
+            secret_key=secret_key,
+            password_file=admin_password_file,
+            totp_secret_file=admin_totp_file,
+        )
         self._bound_port: int = cfg.port
 
     @property
@@ -357,6 +421,10 @@ class GatewayServer:
                 await self._handle_oauth(writer, raw_target, subpath, method, headers, body)
                 return
 
+            if subpath == "/admin" or subpath.startswith("/admin/"):
+                await self._handle_admin(writer, raw_target, subpath, method, headers, body)
+                return
+
             if subpath == "/pair" and method == "POST":
                 await self._handle_pair(writer, headers, body)
                 return
@@ -428,6 +496,25 @@ class GatewayServer:
             parts.append('error="invalid_token"')
             parts.append('error_description="The access token is invalid or expired"')
         return "Bearer " + ", ".join(parts)
+
+    async def _handle_admin(
+        self,
+        writer: asyncio.StreamWriter,
+        raw_target: str,
+        subpath: str,
+        method: str,
+        headers: Dict[str, str],
+        body: bytes,
+    ) -> None:
+        resp = await self.admin.handle(
+            raw_target=raw_target,
+            subpath=subpath,
+            method=method,
+            headers=headers,
+            body=body,
+            client_ip=self._client_ip(headers, writer),
+        )
+        await self._send_http(writer, resp.status, resp.body, resp.content_type, resp.headers)
 
     async def _handle_oauth(
         self,
@@ -511,7 +598,7 @@ __ERROR__
 <p>授权后，该应用可在你的 Windows 工作区内执行命令、读写文件。请核对上方应用与回调地址，仅在你本人刚于 Gemini 中发起连接时批准。</p>
 <form method="post" action="authorize" autocomplete="off">
 <input type="hidden" name="request_id" value="__REQUEST_ID__">
-<label for="pw">McpAgent 授权口令（服务器 /var/lib/mcp-gateway/oauth-approval-password.txt）</label>
+<label for="pw">McpAgent 授权口令（对应你的 owner 审批口令）</label>
 <input id="pw" name="password" type="password" autofocus>
 <div class="btns">
 <button class="approve" type="submit" name="decision" value="approve">批准授权</button>
@@ -720,18 +807,16 @@ __ERROR__
             token_prefix=principal.token_prefix,
             ws=ws,
             protocol_version=DEFAULT_PROTOCOL_VERSION,
+            owner_id=principal.owner_id,
         )
-        reg_info = await self.router.register_device(session)
+        await self.router.register_device(session)
         self.store.record_audit(
             level="INFO",
             category="bridge",
             actor_type="device",
             actor_id=session.device_id,
             status="connected",
-            detail_summary=(
-                f"Device connected ({session.token_prefix}, gen={reg_info['session_gen']}, "
-                f"grace_recovered={reg_info['grace_recovered']})"
-            ),
+            detail_summary=f"Device connected owner={session.owner_id} ({session.token_prefix})",
         )
 
         # Send initial welcome frame
@@ -749,21 +834,15 @@ __ERROR__
             )
         )
 
-        close_code: Optional[int] = None
-        close_reason: str = ""
         try:
             while not ws.closed:
                 try:
                     raw = await asyncio.wait_for(ws.recv_text(), timeout=float(self.cfg.heartbeat_timeout_sec))
                 except asyncio.TimeoutError:
-                    close_code = 4002
-                    close_reason = "heartbeat_timeout"
                     self.logger.warning("Device %s heartbeat timeout", session.device_id)
                     await ws.close(4002, "Heartbeat timeout")
                     break
                 if raw is None:
-                    close_code = getattr(ws, "close_code", None)
-                    close_reason = "eof"
                     break
                 self.router.bytes_in += len(raw.encode("utf-8"))
                 try:
@@ -801,36 +880,18 @@ __ERROR__
                 elif msg_type == "bridge.rpc_result":
                     bridge_req_id = str(msg.get("bridge_req_id", ""))
                     if bridge_req_id:
-                        await self.router.handle_bridge_result(
-                            bridge_req_id,
-                            msg,
-                            from_device_id=session.device_id,
-                        )
+                        await self.router.handle_bridge_result(bridge_req_id, msg)
         except (WebSocketClosed, WebSocketProtocolError, ConnectionResetError, OSError) as exc:
-            close_code = getattr(exc, "code", None) or getattr(ws, "close_code", None)
-            close_reason = redact_text(str(exc))
-            self.logger.info("Bridge WS closed for %s: %s", session.device_id, close_reason)
+            self.logger.info("Bridge WS closed for %s: %s", session.device_id, redact_text(str(exc)))
         finally:
-            unreg_info = await self.router.unregister_device(
-                session.device_id,
-                ws,
-                close_code=close_code,
-                reason=close_reason,
-            )
+            await self.router.unregister_device(session.device_id, ws)
             self.store.record_audit(
                 level="INFO",
                 category="bridge",
                 actor_type="device",
                 actor_id=session.device_id,
                 status="disconnected",
-                detail_summary=(
-                    f"Device disconnected ({session.token_prefix}, code={close_code}, "
-                    f"reason={close_reason or 'none'}, "
-                    f"dur={unreg_info['connected_duration_sec']}s, "
-                    f"inflight={unreg_info['inflight_at_disconnect']}, "
-                    f"grace={unreg_info['entered_grace']}, "
-                    f"grace_recovered={unreg_info['grace_recovered']})"
-                ),
+                detail_summary=f"Device disconnected ({session.token_prefix})",
             )
 
     async def _handle_mcp_delete(self, writer: asyncio.StreamWriter, headers: Dict[str, str]) -> None:
@@ -846,11 +907,242 @@ __ERROR__
             )
             return
         sid = headers.get("mcp-session-id", "").strip()
-        if sid:
-            rec = self._mcp_sessions.get(sid)
-            if rec is not None and rec.get("client_id") == principal.principal_id:
-                self._mcp_sessions.pop(sid, None)
+        if sid and self._get_valid_mcp_session(sid, principal) is not None:
+            self._mcp_sessions.pop(sid, None)
         await self._send_http(writer, 204, b"")
+
+    def _get_valid_mcp_session(self, session_id: str, principal: AuthPrincipal) -> Optional[Dict[str, Any]]:
+        if not session_id:
+            return None
+        sess = self._mcp_sessions.get(session_id)
+        if sess is None:
+            return None
+        if sess.get("client_id") != principal.principal_id:
+            return None
+        if sess.get("owner_id") != principal.owner_id:
+            return None
+        return sess
+
+    def _handle_list_desktops(
+        self,
+        req_id: Any,
+        principal: AuthPrincipal,
+        mcp_session: Optional[Dict[str, Any]],
+        start: float,
+    ) -> Dict[str, Any]:
+        owner_id = principal.owner_id
+        if not owner_id:
+            msg = "无法列出桌面端：当前凭据缺少 owner 作用域。"
+            self.store.record_audit(
+                level="WARN",
+                category="mcp",
+                request_id=str(req_id),
+                actor_type="client",
+                actor_id=principal.principal_id,
+                method="tools/call",
+                tool_name="list_desktops",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                status="error",
+                detail_summary="missing owner scope",
+            )
+            return _tool_text_result(msg, is_error=True)
+
+        selected_device_id: Optional[str] = None
+        if mcp_session is not None:
+            raw_sel = mcp_session.get("selected_device_id")
+            if isinstance(raw_sel, str) and raw_sel:
+                selected_device_id = raw_sel
+
+        desktops: List[Dict[str, Any]] = []
+        for dev in self.store.list_devices():
+            if dev.get("owner_id") != owner_id or dev.get("revoked_at") is not None:
+                continue
+            dev_id = str(dev.get("device_id", ""))
+            desktops.append(
+                {
+                    "device_id": dev_id,
+                    "name": str(dev.get("name", "")),
+                    "online": self.router.is_device_online(dev_id, owner_id),
+                    "selected": selected_device_id is not None and dev_id == selected_device_id,
+                }
+            )
+
+        payload = {
+            "selected_device_id": selected_device_id,
+            "routing_mode": "explicit" if selected_device_id else "auto",
+            "desktops": desktops,
+        }
+        self.store.record_audit(
+            level="INFO",
+            category="mcp",
+            request_id=str(req_id),
+            actor_type="client",
+            actor_id=principal.principal_id,
+            method="tools/call",
+            tool_name="list_desktops",
+            duration_ms=int((time.monotonic() - start) * 1000),
+            status="ok",
+            detail_summary=f"owner={owner_id} count={len(desktops)} selected={selected_device_id or 'auto'}",
+        )
+        return _tool_text_result(json.dumps(payload, ensure_ascii=False, indent=2), is_error=False)
+
+    def _handle_use_desktop(
+        self,
+        req_id: Any,
+        principal: AuthPrincipal,
+        mcp_session: Optional[Dict[str, Any]],
+        arguments: Dict[str, Any],
+        start: float,
+    ) -> Dict[str, Any]:
+        owner_id = principal.owner_id
+        if not owner_id:
+            msg = "无法切换桌面端：当前凭据缺少 owner 作用域。"
+            self.store.record_audit(
+                level="WARN",
+                category="mcp",
+                request_id=str(req_id),
+                actor_type="client",
+                actor_id=principal.principal_id,
+                method="tools/call",
+                tool_name="use_desktop",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                status="error",
+                detail_summary="missing owner scope",
+            )
+            return _tool_text_result(msg, is_error=True)
+
+        if mcp_session is None:
+            msg = "当前 MCP 会话无效或缺失，无法保存桌面端选择；请重新 initialize 或刷新 MCP 连接后重试。"
+            self.store.record_audit(
+                level="WARN",
+                category="mcp",
+                request_id=str(req_id),
+                actor_type="client",
+                actor_id=principal.principal_id,
+                method="tools/call",
+                tool_name="use_desktop",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                status="error",
+                detail_summary=f"owner={owner_id} reason=invalid_session",
+            )
+            return _tool_text_result(msg, is_error=True)
+
+        raw_target = arguments.get("device_id")
+        if not isinstance(raw_target, str) or not raw_target.strip():
+            msg = "参数 device_id 必须为非空字符串（传入桌面端 device_id 或 auto），未更改当前选择。"
+            self.store.record_audit(
+                level="WARN",
+                category="mcp",
+                request_id=str(req_id),
+                actor_type="client",
+                actor_id=principal.principal_id,
+                method="tools/call",
+                tool_name="use_desktop",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                status="error",
+                detail_summary=f"owner={owner_id} reason=invalid_device_id",
+            )
+            return _tool_text_result(msg, is_error=True)
+
+        target = raw_target.strip()
+        if target == "auto":
+            mcp_session["selected_device_id"] = None
+            self.store.record_audit(
+                level="INFO",
+                category="mcp",
+                request_id=str(req_id),
+                actor_type="client",
+                actor_id=principal.principal_id,
+                method="tools/call",
+                tool_name="use_desktop",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                status="ok",
+                detail_summary=f"owner={owner_id} device_id=auto",
+            )
+            return _tool_text_result(
+                json.dumps(
+                    {
+                        "selected_device_id": None,
+                        "routing_mode": "auto",
+                        "message": "已恢复自动选择在线桌面端。",
+                    },
+                    ensure_ascii=False,
+                ),
+                is_error=False,
+            )
+
+        matched: Optional[Dict[str, Any]] = None
+        for dev in self.store.list_devices():
+            if (
+                dev.get("device_id") == target
+                and dev.get("owner_id") == owner_id
+                and dev.get("revoked_at") is None
+            ):
+                matched = dev
+                break
+
+        if matched is None:
+            self.store.record_audit(
+                level="WARN",
+                category="mcp",
+                request_id=str(req_id),
+                actor_type="client",
+                actor_id=principal.principal_id,
+                method="tools/call",
+                tool_name="use_desktop",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                status="error",
+                detail_summary=f"owner={owner_id} device_id={target[:64]} reason=not_found_or_forbidden",
+            )
+            return _tool_text_result(
+                f"桌面端设备 '{target}' 不存在、已吊销或不属于当前账号，未更改当前选择。",
+                is_error=True,
+            )
+
+        device_name = str(matched.get("name", ""))
+        if not self.router.is_device_online(target, owner_id):
+            self.store.record_audit(
+                level="WARN",
+                category="mcp",
+                request_id=str(req_id),
+                actor_type="client",
+                actor_id=principal.principal_id,
+                method="tools/call",
+                tool_name="use_desktop",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                status="error",
+                detail_summary=f"owner={owner_id} device_id={target[:64]} reason=offline",
+            )
+            return _tool_text_result(
+                f"桌面端设备 '{target}'（{device_name}）当前离线，未更改当前选择。",
+                is_error=True,
+            )
+
+        mcp_session["selected_device_id"] = target
+        self.store.record_audit(
+            level="INFO",
+            category="mcp",
+            request_id=str(req_id),
+            actor_type="client",
+            actor_id=principal.principal_id,
+            method="tools/call",
+            tool_name="use_desktop",
+            duration_ms=int((time.monotonic() - start) * 1000),
+            status="ok",
+            detail_summary=f"owner={owner_id} device_id={target[:64]}",
+        )
+        return _tool_text_result(
+            json.dumps(
+                {
+                    "selected_device_id": target,
+                    "name": device_name,
+                    "routing_mode": "explicit",
+                    "message": f"已将当前会话的目标桌面端切换为 {device_name} ({target})。",
+                },
+                ensure_ascii=False,
+            ),
+            is_error=False,
+        )
 
     async def _handle_mcp_post(
         self, writer: asyncio.StreamWriter, headers: Dict[str, str], body: bytes
@@ -905,13 +1197,7 @@ __ERROR__
             return
 
         accept_sse = "text/event-stream" in headers.get("accept", "").lower() and "application/json" not in headers.get("accept", "").lower()
-        raw_session_id = headers.get("mcp-session-id", "").strip()
-        session_id = ""
-        if raw_session_id:
-            rec = self._mcp_sessions.get(raw_session_id)
-            if rec is not None and rec.get("client_id") == principal.principal_id:
-                rec["last_seen_at"] = time.time()
-                session_id = raw_session_id
+        session_id = headers.get("mcp-session-id", "").strip()
         extra_headers: Dict[str, str] = {}
 
         if isinstance(payload, list):
@@ -978,32 +1264,22 @@ __ERROR__
 
         if method == "initialize":
             req_proto = ""
+            client_info_name = ""
+            client_info_version = ""
             if isinstance(params, dict):
                 req_proto = str(params.get("protocolVersion", ""))
+                _ci = params.get("clientInfo")
+                if isinstance(_ci, dict):
+                    client_info_name = str(_ci.get("name", ""))[:48]
+                    client_info_version = str(_ci.get("version", ""))[:24]
             chosen_proto = req_proto if req_proto in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
             new_sid = f"mcp_{uuid.uuid4().hex}"
-            now_ts = time.time()
-            # Prune expired (>24h idle) or excess (>4096) sessions
-            if len(self._mcp_sessions) >= 1024:
-                cutoff = now_ts - 86400.0
-                expired = [
-                    k for k, v in self._mcp_sessions.items()
-                    if float(v.get("last_seen_at", v.get("created_at", 0.0))) < cutoff
-                ]
-                for k in expired:
-                    self._mcp_sessions.pop(k, None)
-                if len(self._mcp_sessions) >= 4096:
-                    oldest = sorted(
-                        self._mcp_sessions.items(),
-                        key=lambda kv: float(kv[1].get("last_seen_at", kv[1].get("created_at", 0.0))),
-                    )
-                    for k, _ in oldest[: len(self._mcp_sessions) - 3072]:
-                        self._mcp_sessions.pop(k, None)
             self._mcp_sessions[new_sid] = {
                 "client_id": principal.principal_id,
+                "owner_id": principal.owner_id,
                 "protocol_version": chosen_proto,
-                "created_at": now_ts,
-                "last_seen_at": now_ts,
+                "created_at": time.time(),
+                "selected_device_id": None,
             }
             self.store.record_audit(
                 level="INFO",
@@ -1014,7 +1290,7 @@ __ERROR__
                 method="initialize",
                 duration_ms=int((time.monotonic() - start) * 1000),
                 status="ok",
-                detail_summary=f"Initialized session protocol={chosen_proto}",
+                detail_summary=(f"Initialized session protocol={chosen_proto}" + (f" client={client_info_name}/{client_info_version}" if client_info_name else "")),
             )
             return (
                 _jsonrpc_result(
@@ -1028,6 +1304,13 @@ __ERROR__
                             "name": "mcp-remote-agent",
                             "version": __version__,
                         },
+                        "instructions": (
+                            "Windows 本机 run_command 默认使用 PowerShell；"
+                            "shell:\"bash\" 使用内嵌或系统 Git Bash（UTF-8）；"
+                            "远程 Linux 可通过 ssh 调用并保持 LC_ALL=C.UTF-8；"
+                            "复杂逻辑请先用 write_file 写入工作区脚本文件再执行，避免多层内联引号；"
+                            "可用 list_desktops 查看桌面端，用 use_desktop 切换当前会话目标设备。"
+                        ),
                     },
                 ),
                 new_sid,
@@ -1039,6 +1322,13 @@ __ERROR__
         if method not in ("tools/list", "tools/call"):
             return _jsonrpc_error(req_id, -32601, f"Method not found: {method}"), session_id
 
+        mcp_session = self._get_valid_mcp_session(session_id, principal)
+        selected_device_id: Optional[str] = None
+        if mcp_session is not None:
+            raw_sel = mcp_session.get("selected_device_id")
+            if isinstance(raw_sel, str) and raw_sel:
+                selected_device_id = raw_sel
+
         tool_name = ""
         if method == "tools/call":
             if not isinstance(params, dict) or not isinstance(params.get("name"), str) or not params["name"].strip():
@@ -1046,6 +1336,37 @@ __ERROR__
             tool_name = params["name"].strip()
             if "arguments" in params and params["arguments"] is not None and not isinstance(params["arguments"], dict):
                 return _jsonrpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object"), session_id
+            if tool_name in _VIRTUAL_TOOL_NAMES:
+                args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                if tool_name == "list_desktops":
+                    tool_res = self._handle_list_desktops(req_id, principal, mcp_session, start)
+                else:
+                    tool_res = self._handle_use_desktop(req_id, principal, mcp_session, args, start)
+                return _jsonrpc_result(req_id, tool_res), session_id
+            # 若近期见过 tools/list，拒绝明显不存在的工具名并给出可用清单（便于排查客户端陈旧清单）
+            _cache_key = principal.owner_id or principal.principal_id
+            _cached = self._tool_names_cache.get(_cache_key)
+            if _cached is not None:
+                _names, _cached_at = _cached
+                if time.monotonic() - _cached_at <= 120.0 and tool_name not in _names:
+                    _msg = (
+                        f"Unknown tool '{tool_name}'. Available: {', '.join(_names)}. "
+                        "若客户端工具清单陈旧，请重新连接 MCP 或刷新 tools/list 后重试。"
+                    )
+                    self.store.record_audit(
+                        level="WARN",
+                        category="mcp",
+                        request_id=str(req_id),
+                        actor_type="client",
+                        actor_id=principal.principal_id,
+                        method=method,
+                        tool_name=tool_name,
+                        duration_ms=int((time.monotonic() - start) * 1000),
+                        status="error",
+                        error_code="-32602",
+                        detail_summary=_msg,
+                    )
+                    return _jsonrpc_error(req_id, -32602, _msg), session_id
 
         try:
             reply = await self.router.forward_rpc(
@@ -1054,8 +1375,9 @@ __ERROR__
                 client_id=principal.principal_id,
                 client_name=principal.name,
                 client_scope=principal.scope,
+                owner_id=principal.owner_id,
                 timeout_sec=self.cfg.request_timeout_sec,
-                session_id=session_id,
+                device_id=selected_device_id,
             )
             dur = int((time.monotonic() - start) * 1000)
             if "error" in reply and reply["error"] is not None:
@@ -1080,6 +1402,22 @@ __ERROR__
                     err_obj.get("data"),
                 ), session_id
 
+            _result = reply.get("result", {}) if isinstance(reply, dict) else {}
+            _detail = f"{method} {tool_name}".strip()
+            if selected_device_id:
+                _detail = f"{_detail} device={selected_device_id}"
+            if method == "tools/list":
+                _tools = _result.get("tools") if isinstance(_result, dict) else None
+                if isinstance(_tools, list):
+                    _merged = _merge_virtual_tools(_tools)
+                    _result = dict(_result)
+                    _result["tools"] = _merged
+                    _names = [str(_t.get("name", "")) for _t in _merged if isinstance(_t, dict) and _t.get("name")]
+                    _cache_key = principal.owner_id or principal.principal_id
+                    self._tool_names_cache[_cache_key] = (_names, time.monotonic())
+                    _detail = f"tools/list count={len(_names)} names={','.join(_names)}"
+                    if selected_device_id:
+                        _detail = f"{_detail} device={selected_device_id}"
             self.store.record_audit(
                 level="INFO",
                 category="mcp",
@@ -1090,9 +1428,9 @@ __ERROR__
                 tool_name=tool_name,
                 duration_ms=dur,
                 status="ok",
-                detail_summary=f"{method} {tool_name}".strip(),
+                detail_summary=_detail,
             )
-            return _jsonrpc_result(req_id, reply.get("result", {})), session_id
+            return _jsonrpc_result(req_id, _result), session_id
         except GatewayError as exc:
             dur = int((time.monotonic() - start) * 1000)
             self.store.record_audit(

@@ -68,6 +68,7 @@ class DeviceSession:
     active_jobs: int = 0
     queued_jobs: int = 0
     last_rtt_ms: Optional[float] = None
+    owner_id: str = "default"
     state: str = "online"  # "online" | "grace"
     session_gen: int = 0
     grace_task: Optional[asyncio.Task[None]] = None
@@ -82,7 +83,7 @@ class GatewayError(Exception):
 
 
 class BridgeRouter:
-    """Routes MCP JSON-RPC requests to the connected PC agent.
+    """Routes MCP JSON-RPC requests to the connected PC agent, isolated per owner.
 
     Stores ONLY minimal in-memory routing state. Never persists commands or outputs.
     """
@@ -101,7 +102,7 @@ class BridgeRouter:
         self._logger = logger or logging.getLogger("mcp_gateway")
         self._lock = asyncio.Lock()
         self._sessions: Dict[str, DeviceSession] = {}
-        self._active_device_id: Optional[str] = None
+        self._active_by_owner: Dict[str, str] = {}
         self._inflight: Dict[str, tuple[str, int, asyncio.Future[Dict[str, Any]]]] = {}
         self._gen_counter: int = 0
         self._started_at = time.time()
@@ -111,6 +112,10 @@ class BridgeRouter:
         self.grace_recovered_count = 0
         self.bytes_in = 0
         self.bytes_out = 0
+
+    @property
+    def _active_device_id(self) -> Optional[str]:
+        return self._active_by_owner.get("default") or next(iter(self._active_by_owner.values()), None)
 
     @property
     def uptime_sec(self) -> int:
@@ -128,11 +133,14 @@ class BridgeRouter:
             and not session.ws.closed
         )
 
-    def _pick_fallback_active_device(self) -> Optional[str]:
+    def _recompute_active_for_owner_locked(self, owner_id: str, removed_device_id: str) -> None:
+        if self._active_by_owner.get(owner_id) != removed_device_id:
+            return
+        self._active_by_owner.pop(owner_id, None)
         for dev_id, sess in self._sessions.items():
-            if self._is_session_online(sess):
-                return dev_id
-        return None
+            if sess.owner_id == owner_id and self._is_session_online(sess):
+                self._active_by_owner[owner_id] = dev_id
+                break
 
     async def register_device(self, session: DeviceSession) -> Dict[str, Any]:
         old: Optional[DeviceSession] = None
@@ -151,22 +159,22 @@ class BridgeRouter:
                 old_grace_task = old.grace_task
                 old.grace_task = None
                 if old.state == "grace":
-                    # Recover in-flight requests without sending close(4000) to dead socket.
                     grace_recovered = True
                     self.grace_recovered_count += 1
                 elif old.ws is not None and old.ws is not session.ws:
                     close_old_online = True
 
             self._sessions[session.device_id] = session
-
-            # Focus guard: do not silently steal _active_device_id from another online device.
-            current_active = self._sessions.get(self._active_device_id) if self._active_device_id else None
+            # Per-owner focus guard: newest device becomes active only when no other
+            # online device holds focus for this owner (unless it is the same device).
+            cur_active_id = self._active_by_owner.get(session.owner_id)
+            cur_active = self._sessions.get(cur_active_id) if cur_active_id else None
             if (
-                self._active_device_id is None
-                or self._active_device_id == session.device_id
-                or not self._is_session_online(current_active)
+                cur_active_id is None
+                or cur_active_id == session.device_id
+                or not self._is_session_online(cur_active)
             ):
-                self._active_device_id = session.device_id
+                self._active_by_owner[session.owner_id] = session.device_id
 
             inflight_for_dev = sum(1 for dev_id, _, _ in self._inflight.values() if dev_id == session.device_id)
 
@@ -186,12 +194,13 @@ class BridgeRouter:
                 pass
 
         self._logger.info(
-            "device_registered device_id=%s session_gen=%d grace_recovered=%s inflight=%d active_device_id=%s",
+            "device_registered device_id=%s owner_id=%s session_gen=%d grace_recovered=%s inflight=%d active=%s",
             session.device_id,
+            session.owner_id,
             session.session_gen,
             grace_recovered,
             inflight_for_dev,
-            self._active_device_id,
+            self._active_by_owner.get(session.owner_id),
         )
         return {
             "grace_recovered": grace_recovered,
@@ -236,14 +245,13 @@ class BridgeRouter:
                 cur.ws = None
                 cur.state = "grace"
                 entered_grace = True
-                if self._active_device_id == device_id:
-                    self._active_device_id = self._pick_fallback_active_device()
+                self._recompute_active_for_owner_locked(cur.owner_id, device_id)
                 cur.grace_task = asyncio.create_task(self._grace_cleanup(device_id, cur))
             else:
+                owner_id = cur.owner_id
                 del self._sessions[device_id]
                 removed = True
-                if self._active_device_id == device_id:
-                    self._active_device_id = self._pick_fallback_active_device()
+                self._recompute_active_for_owner_locked(owner_id, device_id)
 
         if old_grace_task is not None and not old_grace_task.done():
             old_grace_task.cancel()
@@ -287,11 +295,10 @@ class BridgeRouter:
         should_fail = False
         async with self._lock:
             cur = self._sessions.get(device_id)
-            # B1 guard: only clean up if cur is still the exact same grace session & generation.
             if cur is old_session and cur.session_gen == old_session.session_gen and cur.state == "grace":
+                owner_id = cur.owner_id
                 del self._sessions[device_id]
-                if self._active_device_id == device_id:
-                    self._active_device_id = self._pick_fallback_active_device()
+                self._recompute_active_for_owner_locked(owner_id, device_id)
                 should_fail = True
 
         if should_fail:
@@ -316,16 +323,29 @@ class BridgeRouter:
             if session is not None:
                 grace_task = session.grace_task
                 session.grace_task = None
-            if self._active_device_id == device_id:
-                self._active_device_id = self._pick_fallback_active_device()
+                self._recompute_active_for_owner_locked(session.owner_id, device_id)
         if grace_task is not None and not grace_task.done():
             grace_task.cancel()
         if session is not None:
-            await self._fail_device_inflight(device_id, -32003, reason)
+            await self._fail_device_inflight(
+                device_id,
+                -32003,
+                reason,
+                session_gen=session.session_gen,
+            )
             if session.ws is not None:
                 await session.ws.close(code, reason)
             return True
         return False
+
+    async def disconnect_owner_devices(self, owner_id: str, code: int = 4001, reason: str = "Owner revoked") -> int:
+        async with self._lock:
+            device_ids = [dev_id for dev_id, sess in self._sessions.items() if sess.owner_id == owner_id]
+        count = 0
+        for dev_id in device_ids:
+            if await self.disconnect_device(dev_id, code=code, reason=reason):
+                count += 1
+        return count
 
     async def _fail_device_inflight(
         self,
@@ -346,21 +366,44 @@ class BridgeRouter:
             if not fut.done():
                 fut.set_exception(GatewayError(code, message, http_status=503))
 
-    def get_active_session(self, device_id: Optional[str] = None) -> Optional[DeviceSession]:
+    def get_active_session(
+        self,
+        device_id: Optional[str] = None,
+        owner_id: Optional[str] = None,
+        allow_fallback: bool = True,
+    ) -> Optional[DeviceSession]:
         if device_id:
             sess = self._sessions.get(device_id)
-            return sess if self._is_session_online(sess) else None
-        if self._active_device_id and self._active_device_id in self._sessions:
-            sess = self._sessions[self._active_device_id]
             if self._is_session_online(sess):
+                if owner_id is not None and sess.owner_id != owner_id:
+                    return None
                 return sess
+            return None
+        if owner_id is not None:
+            active_id = self._active_by_owner.get(owner_id)
+            if active_id and active_id in self._sessions:
+                sess = self._sessions[active_id]
+                if sess.owner_id == owner_id and self._is_session_online(sess):
+                    return sess
+            if not allow_fallback:
+                return None
+            for sess in self._sessions.values():
+                if sess.owner_id == owner_id and self._is_session_online(sess):
+                    return sess
+            return None
+        if not allow_fallback:
+            return None
         for sess in self._sessions.values():
             if self._is_session_online(sess):
                 return sess
         return None
 
-    def has_online_device(self) -> bool:
-        return self.get_active_session() is not None
+    def is_device_online(self, device_id: str, owner_id: str) -> bool:
+        sess = self._sessions.get(device_id)
+        return self._is_session_online(sess) and sess.owner_id == owner_id  # type: ignore[union-attr]
+
+    def has_online_device(self, owner_id: Optional[str] = None) -> bool:
+        return self.get_active_session(owner_id=owner_id) is not None
 
     def status_snapshot(self) -> Dict[str, Any]:
         session = self.get_active_session()
@@ -408,11 +451,35 @@ class BridgeRouter:
         client_scope: str,
         timeout_sec: Optional[int] = None,
         device_id: Optional[str] = None,
+        owner_id: Optional[str] = None,
+        allow_fallback: bool = True,
         session_id: str = "",
     ) -> Dict[str, Any]:
-        session = self.get_active_session(device_id)
+        session = self.get_active_session(
+            device_id=device_id,
+            owner_id=owner_id,
+            allow_fallback=allow_fallback,
+        )
         if session is None or session.ws is None or session.ws.closed:
             self.total_failed += 1
+            if device_id and owner_id:
+                raise GatewayError(
+                    -32002,
+                    f"Selected PC agent '{device_id}' for owner '{owner_id}' is offline (no active bridge WebSocket connection)",
+                    http_status=503,
+                )
+            if device_id:
+                raise GatewayError(
+                    -32002,
+                    f"Selected PC agent '{device_id}' is offline (no active bridge WebSocket connection)",
+                    http_status=503,
+                )
+            if owner_id:
+                raise GatewayError(
+                    -32002,
+                    f"PC agent for owner '{owner_id}' is offline (no active bridge WebSocket connection)",
+                    http_status=503,
+                )
             raise GatewayError(-32002, "PC agent is offline (no active bridge WebSocket connection)", http_status=503)
         if session.paused and method == "tools/call":
             self.total_failed += 1

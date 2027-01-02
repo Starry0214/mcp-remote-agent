@@ -243,6 +243,8 @@ class GatewayE2ETests(unittest.IsolatedAsyncioTestCase):
                     "read_file",
                     "write_file",
                     "apply_patch",
+                    "list_desktops",
+                    "use_desktop",
                     "filebox_upload",
                     "filebox_download",
                     "list_skills",

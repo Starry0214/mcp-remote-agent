@@ -75,6 +75,11 @@ fi
 echo "==> Installing gateway files to ${INSTALL_DIR}"
 run mkdir -p "$INSTALL_DIR" "$ETC_DIR" "$DATA_DIR" "$LOG_DIR"
 if [[ "$DRY_RUN" -eq 0 ]]; then
+  if [[ -d "${INSTALL_DIR}/mcp_gateway" ]]; then
+    GW_BACKUP="${INSTALL_DIR}/mcp_gateway.bak.$(date +%Y%m%d%H%M%S)"
+    echo "==> Backing up existing ${INSTALL_DIR}/mcp_gateway -> ${GW_BACKUP}"
+    cp -a "${INSTALL_DIR}/mcp_gateway" "${GW_BACKUP}"
+  fi
   rm -rf "${INSTALL_DIR}/mcp_gateway"
   cp -r "${SRC_DIR}/mcp_gateway" "${INSTALL_DIR}/mcp_gateway"
   cp "${SRC_DIR}/run_gateway.py" "${INSTALL_DIR}/run_gateway.py"
